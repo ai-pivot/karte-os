@@ -226,7 +226,11 @@ fn handle_timer() {
     }
 
     set_next_timer();
-    crate::sched::schedule();
+    // Never touch the scheduler before the BSP installed the first task —
+    // secondary harts' timers can fire during boot.
+    if crate::sched::scheduler_started() {
+        crate::sched::schedule();
+    }
 }
 
 /// Trap handler — called from assembly trap_entry.
