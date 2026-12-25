@@ -3,25 +3,37 @@
 # GRUB loads us in 32-bit protected mode with paging ENABLED.
 # We disable paging, set up identity mapping, enable long mode, and jump to 64-bit.
 #
-# Page table layout:
-#   P4[0] → P3 → P2 (2MB pages, identity map 0..128MB for kernel + MMIO fallback)
-#   P4[511] → P3_mmio → P2_mmio (map 0xFEE00000 area for LAPIC)
-#   All mapped with 2MB huge pages for simplicity.
+# Early page table layout (only used until mm::vmm::init() builds the real one):
+#   P4[0] → P3 → P2: 256 × 2MB pages → identity map 0..512MB
+#   P3[1..3]:        3 × 1GB huge pages → identity map 1GB..4GB (LAPIC/IOAPIC/MMIO)
+# NOTE: 512MB..1GB is a hole in the early map; the kernel must not touch it
+# before vmm::init() replaces this table.
 
 .set MULTIBOOT2_MAGIC, 0xE85250D6
 .set MULTIBOOT2_ARCH,  0
-.set MULTIBOOT2_HDR_SIZE, 24
 
 .section .multiboot2, "a"
 .balign 8
 multiboot2_header:
     .long MULTIBOOT2_MAGIC
     .long MULTIBOOT2_ARCH
-    .long MULTIBOOT2_HDR_SIZE
-    .long 0xFFFFFFFF - MULTIBOOT2_MAGIC - MULTIBOOT2_ARCH - MULTIBOOT2_HDR_SIZE + 1
+    .long multiboot2_header_end - multiboot2_header
+    .long 0xFFFFFFFF - MULTIBOOT2_MAGIC - MULTIBOOT2_ARCH - (multiboot2_header_end - multiboot2_header) + 1
+    # Information request tag (type 1): ask GRUB for the memory map, both ACPI
+    # RSDP flavours and the command line. 4 requests → size 24 so the whole
+    # header stays 8-byte aligned (16 + 24 + 8 = 48).
+    .short 1
+    .short 0
+    .long 24
+    .long 6      # memory map (tag 6) — authoritative usable-RAM map
+    .long 14     # ACPI old RSDP (tag 14)
+    .long 15     # ACPI new RSDP / XSDT (tag 15)
+    .long 1      # command line (tag 1)
+    # End tag
     .short 0
     .short 0
     .long 8
+multiboot2_header_end:
 
 .section .data.boot, "aw", @progbits
 .balign 4096
@@ -37,6 +49,12 @@ gdt_desc:
 far_ptr:
     .long 0
     .short 0
+# Multiboot2 registers captured at the very first instruction (EAX = magic,
+# EBX = info address). They live here because both %eax and %edi/%esi are
+# reused by the 32-bit page-table setup long before kmain is called.
+.balign 8
+boot_mb2_magic: .long 0
+boot_mb2_info:  .long 0
 
 .section .text.boot
 .code32
@@ -55,10 +73,14 @@ far_ptr:
 
 _start:
     cli
+    # Capture PC base and stash the multiboot2 registers BEFORE anything can
+    # clobber them (debug_char writes %al; the CR0/CR3 dance overwrites %eax).
+    call .Lget_pc
+.Lget_pc:
+    popl %ebp
+    movl %eax, boot_mb2_magic - .Lget_pc(%ebp)
+    movl %ebx, boot_mb2_info - .Lget_pc(%ebp)
     debug_char S
-
-    movl %eax, %edi
-    movl %ebx, %esi
 
     # ── Disable GRUB's paging ──
     movl %cr0, %eax
@@ -67,12 +89,7 @@ _start:
     xorl %eax, %eax
     movl %eax, %cr3
 
-    # ── Get PC ──
-    call .Lget_pc
-.Lget_pc:
-    popl %ebp
-
-    # ── Set up identity-mapped page tables (0..128MB) ──
+    # ── Set up identity-mapped page tables (0..512MB + 1GB..4GB) ──
     # P4[0] → P3
     leal boot_p3_table - .Lget_pc(%ebp), %ecx
     orl $0x03, %ecx
@@ -193,12 +210,11 @@ _start64:
 
     lea boot_stack_top(%rip), %rsp
 
-    # Pass multiboot2 info to kmain:
-    #   EDI = multiboot2 magic (from %eax at _start)
-    #   ESI = multiboot2 info physical address (from %ebx at _start)
-    # Clear upper 32 bits to ensure valid 64-bit values.
-    movl %edi, %edi
-    movl %esi, %esi
+    # Pass multiboot2 info to kmain (captured at the top of _start):
+    #   EDI = multiboot2 magic
+    #   ESI = multiboot2 info physical address
+    movl boot_mb2_magic(%rip), %edi
+    movl boot_mb2_info(%rip), %esi
 
     call kmain
 

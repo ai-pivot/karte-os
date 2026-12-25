@@ -195,12 +195,14 @@ pub fn exit_raw_mode() {
 }
 
 /// Get terminal window size. Returns (cols, rows).
+///
+/// Kernel ABI: `ioctl(fd, TIOCGWINSZ, ptr)` writes a Linux `struct winsize`
+/// (4 × u16: ws_row, ws_col, ws_xpixel, ws_ypixel) into `ptr` and returns 0.
 pub fn winsize() -> (usize, usize) {
-    let v = unsafe { syscall3(SYS_IOCTL, 0, TIOCGWINSZ, 0) };
-    if v > 0 {
-        let cols = (v as usize) >> 16;
-        let rows = (v as usize) & 0xFFFF;
-        (cols, rows)
+    let mut ws = [0u16; 4];
+    let r = unsafe { syscall3(SYS_IOCTL, 0, TIOCGWINSZ, ws.as_mut_ptr() as usize) };
+    if r == 0 && ws[0] > 0 && ws[1] > 0 {
+        (ws[1] as usize, ws[0] as usize) // (cols, rows)
     } else {
         (80, 25) // default
     }

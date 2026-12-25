@@ -126,3 +126,13 @@ riscv = "0.16"                     # CSR access, register structs
 riscv-rt = "0.17"
 sbi = "0.3.0"                      # SBI timer, system_reset, hsm
 ```
+
+## x86_64 Boot Entry Note (2026-12-25)
+
+GRUB enters `_start` (32-bit) with EAX = multiboot2 magic and EBX = info
+address. `boot.S` computes its PC base first, stores EAX/EBX into
+`boot_mb2_magic` / `boot_mb2_info`, then does `debug_char`, disables paging,
+builds the early identity map (0..512MB via 256×2MB, plus 1GB..4GB via three
+1GB pages), enables long mode and jumps to `_start64`, which reloads the two
+saved values into EDI/ESI and calls `kmain(magic, mbi_addr)`. The multiboot2
+header requests tags 6 (memory map), 14/15 (ACPI RSDP) and 1 (cmdline).

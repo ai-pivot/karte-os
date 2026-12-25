@@ -221,6 +221,7 @@ fn epoll_target_supported(desc: &crate::driver::fs::FileDescriptor) -> bool {
         crate::driver::fs::FdType::Stdio
         | crate::driver::fs::FdType::PipeRead
         | crate::driver::fs::FdType::PipeWrite => true,
+        crate::driver::fs::FdType::CharDev(_) => true,
         crate::driver::fs::FdType::Eventfd | crate::driver::fs::FdType::Timerfd => true,
         crate::driver::fs::FdType::Epoll
         | crate::driver::fs::FdType::File

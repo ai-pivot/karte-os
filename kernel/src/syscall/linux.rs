@@ -531,7 +531,7 @@ fn translate_x86_64(id: usize, args: [usize; 6]) -> Option<Translation> {
         L_PTRACE => Some(Translation::Handled(super::ERR_INVAL)),
         L_TKILL | L_TGKILL => Some(Translation::Handled(0)), // stub
         L_GET_RANDOM => Some(Translation::Dispatch {
-            karte_nr: 114, // LINUX_GETRANDOM
+            karte_nr: 116, // LINUX_GETRANDOM
             args,
         }),
         L_GETRUSAGE => Some(Translation::Handled(0)),

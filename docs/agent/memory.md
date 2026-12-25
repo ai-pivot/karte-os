@@ -183,3 +183,25 @@ pub struct AddressSpaceHandle { root: PageTableRoot }  // Per-process state
 - `UserReturnState` bundles CR3 + RSP0 + FS_BASE for user return
 - `restore_for_user_return()` restores all state atomically
 - `restore_fs_base()` always writes MSR, even for zero value
+
+## x86_64 Multi-Region PMM & MMIO Mapping (2026-12-25)
+
+- **Memory map**: `arch/x86_64/multiboot2.rs::parse()` parses multiboot2 tag 6
+  (E820 equivalent) into `[MemoryRegion; 64]`, plus tag 14/15 (ACPI RSDP copy),
+  tag 1 (cmdline) and tag 4 (legacy basic meminfo, fallback only). The magic
+  (EAX) is stashed by `boot.S` into `boot_mb2_magic` before `debug_char`
+  clobbers `%al`; `kmain(hartid, dtb_ptr)` on x86_64 is really
+  `(magic, mbi_addr)`.
+- **PMM**: `pmm::init_with_regions(&[(base, len)])` sets every bitmap bit to
+  RESERVED and clears only usable regions (`mark_usable_range`). Holes
+  (PCI/ACPI/reserved) are never allocated. `init_with_size` (single contiguous
+  region from tag 4) is the legacy fallback.
+- **MMIO**: `vmm::map_mmio(phys, size)` / `map_mmio_range(root, start, end)`
+  map device ranges 4KB-granular with `PTEFlags::MMIO`
+  (x86: PRESENT|WRITABLE|PCD|PWT|NX; riscv: V|R|W) and flush the TLB.
+  Only `0..total_memory` and `0xFE000000..0xFF000000` are identity-mapped at
+  boot, so any BAR outside that window (e.g. a VGA LFB at `0xE0000000`) needs
+  `map_mmio` before being touched.
+- **Frame release**: `munmap` / `madvise(DONTNEED|FREE)` call
+  `free_mapped_frame` (dealloc only `is_ram_frame` frames). No PageRef
+  refcounting exists yet — shared frames (memfd/fb/shm) must add it first.

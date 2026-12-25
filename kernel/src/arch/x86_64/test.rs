@@ -36,6 +36,8 @@ pub fn run_tests() {
     test_vma_fork_clone();
     test_vma_stack_scratch_bound();
     test_restore_zero_fs_base();
+    test_vma_update_prot_split();
+    crate::arch::multiboot2::run_tests();
 }
 
 fn test_trap_context_size() {
@@ -548,5 +550,26 @@ fn test_restore_zero_fs_base() {
         crate::sched::set_task_fs_base(slot, orig_task);
 
         restored == 0
+    });
+}
+
+/// mprotect must only change the touched sub-range: vma_update_prot splits
+/// partially-overlapping VMAs instead of overwriting the whole region's prot.
+fn test_vma_update_prot_split() {
+    run_test("x86_64 vma_update_prot_split", || {
+        let root = TEST_ROOT_A;
+        crate::mm::vma::init_root(root).ok();
+        let s = 0x7000_0300_0000usize;
+        if crate::mm::vma::vma_add(root, s, s + 0x10000, 3, false).is_err() {
+            crate::mm::vma::release_root(root);
+            return false;
+        }
+        crate::mm::vma::vma_update_prot(root, s + 0x1000, s + 0x2000, 1);
+        let ok = crate::mm::vma::vma_check(root, s) == Some(3)
+            && crate::mm::vma::vma_check(root, s + 0x1500) == Some(1)
+            && crate::mm::vma::vma_check(root, s + 0x3000) == Some(3)
+            && crate::mm::vma::vma_check(root, s + 0x10000).is_none();
+        crate::mm::vma::release_root(root);
+        ok
     });
 }

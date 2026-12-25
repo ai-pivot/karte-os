@@ -92,7 +92,7 @@ pub const LINUX_MPROTECT: usize = 111;
 pub const LINUX_MUNMAP: usize = 112;
 pub const LINUX_ARCH_PRCTL: usize = 113;
 pub const LINUX_MADVISE: usize = 114;
-pub const LINUX_GETRANDOM: usize = 114;
+pub const LINUX_GETRANDOM: usize = 116;
 pub const LINUX_SET_TID_ADDRESS: usize = 115;
 
 // ─── Error codes ──────────────────────────────────────────────────
@@ -514,13 +514,21 @@ fn mirror_user_json_log(data: &[u8]) {
 }
 
 /// Check if a path refers to a pseudo-filesystem that doesn't exist on disk.
+///
+/// Accepts both "/dev/x" (raw user path) and "dev/x" (after `resolve_path`,
+/// which strips the leading slash) — matching whole path segments so a real
+/// file named e.g. "tmpfile" is NOT treated as /tmp.
 fn is_pseudo_path(path: &str) -> bool {
-    path.starts_with("/proc")
-        || path.starts_with("/sys")
-        || path.starts_with("/dev")
-        || path.starts_with("/run")
-        || path.starts_with("/etc")
-        || path.starts_with("/tmp")
+    let p = path.trim_start_matches('/');
+    fn seg(p: &str, name: &str) -> bool {
+        p == name || (p.starts_with(name) && p.as_bytes()[name.len()] == b'/')
+    }
+    seg(p, "proc")
+        || seg(p, "sys")
+        || seg(p, "dev")
+        || seg(p, "run")
+        || seg(p, "etc")
+        || seg(p, "tmp")
 }
 
 /// Fill a Linux x86_64 stat structure buffer (144 bytes).
@@ -939,6 +947,16 @@ fn linux_openat(_dirfd: usize, pathname: usize, flags: usize, _mode: usize) -> i
         }
         Err(e) => {
             let _ = e;
+            // Built-in character devices (/dev/null, /dev/zero, /dev/tty)
+            // are real devices — resolved before the pseudo-path fallback.
+            if let Some(kind) = crate::driver::devfs::lookup(&path_str) {
+                return crate::process::with_fd_table(|fd_table| {
+                    match fd_table.alloc_char_dev(kind.name(), our_flags as u32, kind) {
+                        Some(fd) => fd as isize,
+                        None => ERR_NOENT,
+                    }
+                });
+            }
             // Only fake virtual pseudo-filesystem paths (/proc, /sys, /dev, /etc, /run)
             let is_pseudo = is_pseudo_path(&path_str);
             // /etc/resolv.conf, /etc/localtime etc. — fake these too
@@ -1861,12 +1879,14 @@ fn sys_write(fd: i32, buf: usize, len: usize) -> isize {
             return ERR_INVAL; // can't write to read end
         }
         Some((FdType::Stdio, _, _)) => {
-            // Stdio: write to console
-            for i in 0..len {
-                let byte = user_read::<u8>(buf + i);
-                crate::arch::platform::console_putchar(byte);
-            }
-            return len as isize;
+            return console_write_from_user(buf, len);
+        }
+        Some((FdType::CharDev(kind), _, _)) => {
+            return match kind {
+                crate::driver::devfs::CharDevKind::Null
+                | crate::driver::devfs::CharDevKind::Zero => len as isize,
+                crate::driver::devfs::CharDevKind::Tty => console_write_from_user(buf, len),
+            };
         }
         Some((FdType::FakeFile(_), _, _)) => {
             // FakeFile: write to in-memory buffer
@@ -1877,6 +1897,10 @@ fn sys_write(fd: i32, buf: usize, len: usize) -> isize {
         Some((FdType::Urandom, _, _)) => {
             // /dev/urandom: writes are silently discarded
             return len as isize;
+        }
+        #[cfg(target_arch = "x86_64")]
+        Some((FdType::Eventfd, _, _)) => {
+            return crate::syscall::epoll::eventfd::eventfd_write(fd, buf, len);
         }
         Some((FdType::VfsFile(vfs_fd), _, _)) => {
             // VFS file: copy user data to kernel buffer first, because
@@ -1895,12 +1919,9 @@ fn sys_write(fd: i32, buf: usize, len: usize) -> isize {
             // Fall through to file write below
         }
         _ => {
-            // Unknown fd — still try to write to console instead of failing
-            for i in 0..len {
-                let byte = user_read::<u8>(buf + i);
-                crate::arch::platform::console_putchar(byte);
-            }
-            return len as isize;
+            // Unknown/unsupported fd type: report an error instead of silently
+            // writing to the console (that masked mis-wired fd types).
+            return ERR_INVAL;
         }
     }
 
@@ -1954,19 +1975,19 @@ fn sys_read(fd: i32, buf: usize, len: usize) -> isize {
             return ERR_INVAL; // can't read from write end
         }
         Some((FdType::Stdio, _, _)) => {
-            // Stdio stdin (fd 0 default): blocking read from TTY
-            // TTY read needs to write to user memory — use intermediate buffer
-            let mut kbuf = alloc::vec![0u8; len];
-            loop {
-                let result = crate::driver::tty::read(kbuf.as_mut_ptr() as usize, len);
-                if result > 0 {
-                    let user_buf = UserSliceMut::new(buf, len).unwrap();
-                    user_buf.copy_from_slice(&kbuf[..result as usize]);
-                    return result;
+            return tty_read_blocking(buf, len);
+        }
+        Some((FdType::CharDev(kind), _, _)) => {
+            return match kind {
+                crate::driver::devfs::CharDevKind::Null => 0,
+                crate::driver::devfs::CharDevKind::Zero => {
+                    for i in 0..len {
+                        user_write::<u8>(buf + i, 0);
+                    }
+                    len as isize
                 }
-                crate::driver::tty::poll_uart();
-                crate::sched::schedule();
-            }
+                crate::driver::devfs::CharDevKind::Tty => tty_read_blocking(buf, len),
+            };
         }
         Some((FdType::File, _, _)) => {
             // Fall through to file read below
@@ -1976,6 +1997,10 @@ fn sys_read(fd: i32, buf: usize, len: usize) -> isize {
             return crate::process::with_fd_table(|fd_table| {
                 fd_table.fake_read(fd, buf, len).unwrap_or(0)
             }) as isize;
+        }
+        #[cfg(target_arch = "x86_64")]
+        Some((FdType::Eventfd, _, _)) => {
+            return crate::syscall::epoll::eventfd::eventfd_read(fd, buf, len);
         }
         Some((FdType::VfsFile(vfs_fd), _, _)) => {
             // VFS file: read into kernel buffer first, then copy to user space.
@@ -2291,6 +2316,10 @@ pub fn prot_to_pte_flags(prot: usize) -> crate::mm::vmm::PTEFlags {
     #[cfg(target_arch = "riscv64")]
     {
         use crate::mm::vmm::PTEFlags;
+        if prot == 0 {
+            // PROT_NONE: a leaf with no R/W/X/U — any access faults.
+            return PTEFlags::V;
+        }
         let mut f = PTEFlags::V | PTEFlags::U;
         if readable {
             f |= PTEFlags::R;
@@ -2301,16 +2330,18 @@ pub fn prot_to_pte_flags(prot: usize) -> crate::mm::vmm::PTEFlags {
         if executable {
             f |= PTEFlags::X;
         }
-        // If nothing specified, default to R+W
-        if prot == 0 {
-            f |= PTEFlags::R | PTEFlags::W;
-        }
         f
     }
 
     #[cfg(target_arch = "x86_64")]
     {
         use crate::mm::vmm::PTEFlags;
+        if prot == 0 {
+            // PROT_NONE: keep the frame mapped (data preserved) but strip the
+            // USER bit so any Ring 3 access raises a protection fault. The PF
+            // handler sees VMA prot == 0 and refuses to grant access.
+            return PTEFlags::PRESENT | PTEFlags::NX;
+        }
         let mut f = PTEFlags::PRESENT | PTEFlags::USER;
         if writable {
             f |= PTEFlags::WRITABLE;
@@ -2391,7 +2422,9 @@ fn linux_munmap(addr: usize, len: usize) -> isize {
     crate::arch::trap::with_kernel_cr3(|| {
         let user_pt = crate::arch::trap::get_user_pt_safe();
         for vaddr in (start..end).step_by(page_size) {
-            crate::mm::vmm::unmap_user(user_pt, vaddr);
+            if let Some(paddr) = crate::mm::vmm::unmap_user(user_pt, vaddr) {
+                free_mapped_frame(paddr);
+            }
         }
         flush_tlb_all();
     });
@@ -2399,11 +2432,24 @@ fn linux_munmap(addr: usize, len: usize) -> isize {
     {
         let user_pt = crate::arch::trap::get_current_user_pt();
         for vaddr in (start..end).step_by(page_size) {
-            crate::mm::vmm::unmap_user(user_pt, vaddr);
+            if let Some(paddr) = crate::mm::vmm::unmap_user(user_pt, vaddr) {
+                free_mapped_frame(paddr);
+            }
         }
         flush_tlb_all();
     }
     0
+}
+
+/// Return the physical frame backing a just-unmapped user page to the PMM.
+/// Only RAM frames are freed — device/MMIO frames (identity-mapped shared
+/// regions) must never be returned. The frame must not be shared by another
+/// address space (fork deep-copies frames; shared mappings do not exist yet).
+fn free_mapped_frame(paddr: usize) {
+    let frame = paddr & !(crate::mm::pmm::page_size() - 1);
+    if crate::mm::pmm::is_ram_frame(frame) {
+        crate::mm::pmm::dealloc_frame(frame);
+    }
 }
 
 /// Helper: flush the entire TLB (architecture-independent).
@@ -2606,8 +2652,9 @@ fn linux_madvise(addr: usize, len: usize, advice: usize) -> isize {
                 let user_pt = crate::arch::trap::get_user_pt_safe();
                 let mut vaddr = start;
                 while vaddr < end {
-                    // unmap_user frees the physical frame and removes the PTE
-                    crate::mm::vmm::unmap_user(user_pt, vaddr);
+                    if let Some(paddr) = crate::mm::vmm::unmap_user(user_pt, vaddr) {
+                        free_mapped_frame(paddr);
+                    }
                     vaddr += page_size;
                 }
                 flush_tlb_all();
@@ -2617,7 +2664,9 @@ fn linux_madvise(addr: usize, len: usize, advice: usize) -> isize {
                 let user_pt = crate::arch::trap::get_current_user_pt();
                 let mut vaddr = start;
                 while vaddr < end {
-                    crate::mm::vmm::unmap_user(user_pt, vaddr);
+                    if let Some(paddr) = crate::mm::vmm::unmap_user(user_pt, vaddr) {
+                        free_mapped_frame(paddr);
+                    }
                     vaddr += page_size;
                 }
                 flush_tlb_all();
@@ -2874,6 +2923,17 @@ pub(crate) fn sys_open(path: usize, path_len: usize, flags: u32) -> isize {
         Err(_) => {}
     }
 
+    // Built-in character devices (/dev/null, /dev/zero, /dev/tty) are real
+    // devices — resolved before the pseudo-filesystem fallback.
+    if let Some(kind) = crate::driver::devfs::lookup(&name) {
+        return crate::process::with_fd_table(|fd_table| {
+            match fd_table.alloc_char_dev(kind.name(), flags, kind) {
+                Some(fd) => fd as isize,
+                None => ERR_NOMEM,
+            }
+        });
+    }
+
     // If VFS failed, check for pseudo-filesystem paths
     let is_pseudo = is_pseudo_path(&name);
 
@@ -2950,8 +3010,33 @@ fn cleanup_fd_resources(fd: usize, desc: FileDescriptor) {
         | FdType::File
         | FdType::FakeFile(_)
         | FdType::VirtualFile
-        | FdType::Urandom => {}
+        | FdType::Urandom
+        | FdType::CharDev(_) => {}
     }
+}
+
+/// Blocking read from the tty into a user buffer (Stdio stdin & /dev/tty).
+fn tty_read_blocking(buf: usize, len: usize) -> isize {
+    let mut kbuf = alloc::vec![0u8; len];
+    loop {
+        let result = crate::driver::tty::read(kbuf.as_mut_ptr() as usize, len);
+        if result > 0 {
+            let user_buf = UserSliceMut::new(buf, len).unwrap();
+            user_buf.copy_from_slice(&kbuf[..result as usize]);
+            return result;
+        }
+        crate::driver::tty::poll_uart();
+        crate::sched::schedule();
+    }
+}
+
+/// Copy `len` bytes from user memory to the kernel console; returns `len`.
+fn console_write_from_user(buf: usize, len: usize) -> isize {
+    for i in 0..len {
+        let byte = user_read::<u8>(buf + i);
+        crate::arch::platform::console_putchar(byte);
+    }
+    len as isize
 }
 
 fn cleanup_current_process_fds() {
@@ -3755,6 +3840,93 @@ pub fn run_tests() {
             && SYS_READ == 3
             && SYS_BRK == 4
             && SYS_GETPID == 5
+    });
+
+    crate::test::run_test("syscall_pseudo_path_slash_agnostic", || {
+        is_pseudo_path("/dev/urandom")
+            && is_pseudo_path("dev/urandom")
+            && is_pseudo_path("proc/self/stat")
+            && is_pseudo_path("/tmp/x")
+            && is_pseudo_path("tmp")
+            && !is_pseudo_path("tmpfile")
+            && !is_pseudo_path("/tmpfile")
+            && !is_pseudo_path("devnull")
+    });
+
+    crate::test::run_test("syscall_devfs_null", || {
+        let path = b"/dev/null";
+        let fd = dispatch(
+            SYS_OPEN,
+            [
+                path.as_ptr() as usize,
+                path.len(),
+                O_RDONLY as usize,
+                0,
+                0,
+                0,
+            ],
+        );
+        if fd < 0 {
+            return false;
+        }
+        let buf = [0xAAu8; 8];
+        let w = dispatch(SYS_WRITE, [fd as usize, buf.as_ptr() as usize, 8, 0, 0, 0]);
+        let r = dispatch(SYS_READ, [fd as usize, buf.as_ptr() as usize, 8, 0, 0, 0]);
+        dispatch(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        w == 8 && r == 0
+    });
+
+    crate::test::run_test("syscall_devfs_zero", || {
+        let path = b"/dev/zero";
+        let fd = dispatch(
+            SYS_OPEN,
+            [
+                path.as_ptr() as usize,
+                path.len(),
+                O_RDONLY as usize,
+                0,
+                0,
+                0,
+            ],
+        );
+        if fd < 0 {
+            return false;
+        }
+        let mut buf = [0xAAu8; 8];
+        let r = dispatch(
+            SYS_READ,
+            [fd as usize, buf.as_mut_ptr() as usize, 8, 0, 0, 0],
+        );
+        dispatch(SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        r == 8 && buf.iter().all(|b| *b == 0)
+    });
+
+    crate::test::run_test("syscall_internal_numbers_unique", || {
+        LINUX_MADVISE != LINUX_GETRANDOM
+            && LINUX_GETRANDOM == 116
+            && LINUX_SET_TID_ADDRESS != LINUX_GETRANDOM
+            && LINUX_MADVISE != LINUX_SET_TID_ADDRESS
+    });
+
+    crate::test::run_test("syscall_prot_none_flags", || {
+        let f = prot_to_pte_flags(0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::mm::vmm::PTEFlags;
+            f.contains(PTEFlags::PRESENT)
+                && !f.contains(PTEFlags::USER)
+                && !f.contains(PTEFlags::WRITABLE)
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            use crate::mm::vmm::PTEFlags;
+            !f.contains(PTEFlags::R) && !f.contains(PTEFlags::W) && !f.contains(PTEFlags::X)
+        }
+    });
+
+    crate::test::run_test("syscall_write_unknown_fd_returns_einval", || {
+        let buf = [0u8; 8];
+        dispatch(SYS_WRITE, [99, buf.as_ptr() as usize, 4, 0, 0, 0]) == ERR_INVAL
     });
 
     crate::test::run_test("syscall_getpid_returns_valid", || {
@@ -4695,10 +4867,24 @@ fn sys_fork() -> isize {
     }
 
     // Clone fd table
-    // Fork: deep-copy fd table (each process has independent fds)
+    // Fork: deep-copy the fd table (each process has independent fd entries),
+    // but pipe endpoints are shared kernel objects — bump each end's refcount
+    // so neither process tears the pipe down while the other still holds it.
     let fd_table = {
-        let parent_fd = current.fd_table.lock();
-        alloc::sync::Arc::new(spin::Mutex::new(parent_fd.clone()))
+        let cloned = {
+            let parent_fd = current.fd_table.lock();
+            parent_fd.clone()
+        };
+        for (_fd, desc) in cloned.iter_valid() {
+            if let Some(pipe_id) = desc.pipe_id {
+                match &desc.fd_type {
+                    crate::driver::fs::FdType::PipeRead => crate::driver::pipe::inc_read(pipe_id),
+                    crate::driver::fs::FdType::PipeWrite => crate::driver::pipe::inc_write(pipe_id),
+                    _ => {}
+                }
+            }
+        }
+        alloc::sync::Arc::new(spin::Mutex::new(cloned))
     };
 
     // Create child process (env is inherited from parent)
@@ -4787,11 +4973,14 @@ pub const TERM_ECHO_OFF: usize = 3; // Disable echo
 ///   cmd=TCSETS, arg=TERM_ECHO_OFF: Disable echo
 ///   cmd=TIOCGWINSZ: Returns (cols << 16 | rows) packed into usize
 pub fn sys_ioctl(fd: i32, cmd: usize, arg: usize) -> isize {
-    // Log all ioctl calls for debugging TUI init.
-    // fd 0/1/2 (stdin/stdout/stderr) all refer to the console tty — busybox
-    // ash probes its controlling terminal via stderr (fd 2), so accept all
-    // three; anything else has no tty semantics.
-    if fd < 0 || fd > 2 {
+    // Dispatch by fd type: tty ioctls apply to any fd of type Stdio (fd
+    // 0/1/2 are pre-allocated as Stdio; dup2 can also place one elsewhere).
+    // Other fd types (devices) get their own dispatch when they exist.
+    match get_fd_info(fd) {
+        Some((FdType::Stdio, _, _)) => {}
+        _ => return ERR_INVAL,
+    }
+    if fd < 0 {
         return ERR_INVAL;
     }
 

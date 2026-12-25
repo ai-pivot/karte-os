@@ -74,7 +74,7 @@ mod riscv_impl {
             while total_read < buf.len() {
                 let byte_offset = offset_in_first_sector + total_read;
                 let sector_idx = base_sector + byte_offset / 512;
-                crate::driver::virtio::read_block(sector_idx, &mut sector_buf)
+                crate::driver::block::read_sector(sector_idx, &mut sector_buf)
                     .map_err(|_| StorageError("read failed"))?;
 
                 let src_start = byte_offset % 512;
@@ -109,7 +109,7 @@ mod riscv_impl {
                 let byte_offset = offset_in_first_sector + total_written;
                 let sector_idx = base_sector + byte_offset / 512;
 
-                crate::driver::virtio::read_block(sector_idx, &mut sector_buf)
+                crate::driver::block::read_sector(sector_idx, &mut sector_buf)
                     .map_err(|_| StorageError("read-modify-write: read failed"))?;
 
                 let src_start = byte_offset % 512;
@@ -119,7 +119,7 @@ mod riscv_impl {
                 sector_buf[src_start..src_start + to_copy]
                     .copy_from_slice(&buf[total_written..total_written + to_copy]);
 
-                crate::driver::virtio::write_block(sector_idx, &sector_buf)
+                crate::driver::block::write_sector(sector_idx, &sector_buf)
                     .map_err(|_| StorageError("read-modify-write: write failed"))?;
                 total_written += to_copy;
             }
@@ -259,28 +259,15 @@ mod x86_64_impl {
 
     /// x86_64 block I/O dispatch: tries AHCI first, falls back to VirtIO.
     fn block_read(sector: usize, buf: &mut [u8]) -> Result<(), &'static str> {
-        if crate::driver::ahci::is_available() {
-            crate::driver::ahci::read_block(sector, buf)
-        } else {
-            crate::arch::virtio_blk::read_block(sector, buf)
-        }
+        crate::driver::block::read_sector(sector, buf)
     }
 
     fn block_write(sector: usize, buf: &[u8]) -> Result<(), &'static str> {
-        if crate::driver::ahci::is_available() {
-            crate::driver::ahci::write_block(sector, buf)
-        } else {
-            crate::arch::virtio_blk::write_block(sector, buf)
-        }
+        crate::driver::block::write_sector(sector, buf)
     }
 
     fn block_capacity() -> u64 {
-        crate::driver::ahci::capacity()
-            .or_else(|| {
-                // Try VirtIO
-                unsafe { crate::arch::virtio_blk::capacity() }
-            })
-            .unwrap_or(0)
+        crate::driver::block::capacity_sectors().unwrap_or(0)
     }
 
     pub struct Fat32Storage {

@@ -148,3 +148,22 @@
 | ... | +0x1000 each | ... |
 | VirtIO MMIO[7] | 0x10008000 | 0x1000 |
 | PLIC | 0x0C000000 | 0x400000 |
+
+## Block Layer Registry & devfs Skeleton (2026-12-25)
+
+- **Unified block layer**: `driver/block.rs` keeps a priority-ordered registry
+  (`register_block_device`, first registered = system disk). `read_sector` /
+  `write_sector` / `capacity_sectors` dispatch to the primary device.
+  x86_64 probe order in `main.rs` is NVMe → AHCI → VirtIO-blk; adapters are
+  `block::AhciBlockDevice`, `block::VirtioBlkDevice`, and `nvme::NvmeBlockDevice`
+  (registers itself). riscv registers `block::VirtIOBlock`. ext4/fat32 on both
+  archs call `block::read_sector/write_sector` — no driver hardcoding at call
+  sites.
+- **devfs**: `driver/devfs.rs` maps `/dev/null`, `/dev/zero`, `/dev/tty` to
+  `FdType::CharDev(CharDevKind)`; `sys_open` / `linux_openat` resolve these
+  before the pseudo-path fallback. `/dev/urandom` stays on `FdType::Urandom`.
+- **FdType extension checklist**: adding a variant requires arms in
+  `is_readable`/`is_writable` (both cfg variants) in `driver/fs.rs`,
+  `cleanup_fd_resources`, `sys_read`, `sys_write`, and `epoll_target_supported`.
+- **sys_write/ioctl contracts**: unknown fd types return `ERR_INVAL` (no more
+  console fallback); `sys_ioctl` dispatches by `FdType::Stdio`; `MAX_FDS` = 128.

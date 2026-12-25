@@ -76,20 +76,12 @@ fn is_offset_valid(offset: usize) -> bool {
 
 fn block_read(sector: usize, buf: &mut [u8]) -> Result<(), &'static str> {
     READ_COUNT.fetch_add(1, Ordering::Relaxed);
-    if crate::driver::ahci::is_available() {
-        crate::driver::ahci::read_block(sector, buf)
-    } else {
-        crate::arch::virtio_blk::read_block(sector, buf)
-    }
+    crate::driver::block::read_sector(sector, buf)
 }
 
 fn block_write(sector: usize, buf: &[u8]) -> Result<(), &'static str> {
     WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
-    if crate::driver::ahci::is_available() {
-        crate::driver::ahci::write_block(sector, buf)
-    } else {
-        crate::arch::virtio_blk::write_block(sector, buf)
-    }
+    crate::driver::block::write_sector(sector, buf)
 }
 
 pub struct KarteBlockDevice;

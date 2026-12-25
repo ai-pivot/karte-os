@@ -18,6 +18,7 @@ pub mod p9;
 pub mod virtio;
 
 pub mod block;
+pub mod devfs;
 pub mod ext4;
 pub mod fat32;
 pub mod fs;
