@@ -21,8 +21,8 @@ smoltcp Protocol Stack
     ↓ Device trait (receive / transmit)
 Device Adapter (net/device.rs)
     ↓ VirtRxToken / VirtTxToken → NET_STATE buffer
-VirtIO Net Driver (driver/net.rs)
-    ↓ MMIO registers at 0x10007000 (QEMU virt slot 6)
+VirtIO Net Driver — riscv64: driver/net.rs (MMIO 0x10007000, QEMU virt slot 6)
+                   x86_64:  arch/x86_64/virtio_net.rs (PCI BAR)
 QEMU user-mode networking (10.0.2.15/24, gw 10.0.2.2)
 ```
 
@@ -33,7 +33,23 @@ QEMU user-mode networking (10.0.2.15/24, gw 10.0.2.2)
 | `kernel/src/net/mod.rs` | Module organization |
 | `kernel/src/net/device.rs` | smoltcp `Device` trait implementation wrapping VirtIO Net |
 | `kernel/src/net/iface.rs` | `NetStack` — global network state (Interface, SocketSet, socket metadata) |
-| `kernel/src/driver/net.rs` | VirtIO Net MMIO driver (probe, init, send_raw, recv_raw) |
+| `kernel/src/net/stats.rs` | Cross-arch RX frame census counters (EtherType / IPv4-proto breakdown) |
+| `kernel/src/driver/net.rs` | VirtIO Net MMIO driver (riscv64 only: probe, init, send_raw, recv_raw) |
+| `kernel/src/arch/x86_64/virtio_net.rs` | VirtIO Net PCI driver (x86_64) |
+
+## RX Frame Census
+
+Diagnostic counters live in `net/stats.rs` (`RX_TYPE_ARP/IPV4/OTHER`, `RX_V4_TCP/UDP/ICMP`):
+
+- recorded in `net/device.rs::NetDevice::receive_packet` — one shared code path, so
+  both architectures are counted (`net::stats::record_frame(&buf[..len])`);
+- reported by `net/iface.rs::drt_net_tick` via `net::stats::snapshot()`, once every
+  5 s (`CENSUS_NEXT`), printing `[rx] census arp=… ipv4=… other=…` and
+  `[rx] v4 proto tcp=… udp=… icmp=…`.
+
+Do not move these counters back into `driver/net.rs`: that module is
+`#[cfg(target_arch = "riscv64")]` and cross-arch references to it break the
+x86_64 build.
 
 ## Network Configuration
 

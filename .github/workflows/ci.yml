@@ -92,7 +92,9 @@ jobs:
           restore-keys: x86-cargo-
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common xorriso mtools
+        # grub-pc-bin supplies the BIOS GRUB modules that grub-mkrescue embeds;
+        # without it the ISO build fails (matched by the local INSTALL.md deps).
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin ovmf xorriso mtools
 
       - name: Build user programs (x86_64)
         run: cd user && make ARCH=x86_64 clean && make ARCH=x86_64
@@ -135,7 +137,13 @@ jobs:
           restore-keys: riscv-cargo-
 
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc gcc-riscv64-linux-gnu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu
+          # Ubuntu >= 25.10 ships qemu-system-riscv64 in its own package
+          # (qemu-system-riscv); older releases keep it in qemu-system-misc.
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          command -v qemu-system-riscv64
 
       - name: Build user programs
         # RISC-V job: user/Makefile defaults to ARCH=x86_64 — pass it explicitly.
@@ -176,7 +184,13 @@ jobs:
           restore-keys: riscv-cargo-
 
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc gcc-riscv64-linux-gnu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu
+          # Ubuntu >= 25.10 ships qemu-system-riscv64 in its own package
+          # (qemu-system-riscv); older releases keep it in qemu-system-misc.
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          command -v qemu-system-riscv64
 
       - name: Build and boot
         run: |
@@ -225,6 +239,42 @@ jobs:
             exit 1
           fi
 
+  # ---------------------------------------------------------------------------
+  #  x86_64 integration tests (in-QEMU TAP suite, run-tests-x86_64.sh)
+  #  Gate for the x86_64 kernel build + test suite: an x86-only compile break
+  #  went unnoticed for ~2.5 months because nothing ran this path in CI.
+  # ---------------------------------------------------------------------------
+  test-x86:
+    runs-on: ubuntu-latest
+    needs: build-x86
+    env:
+      # Pinned to the same nightly as build-x86 (see "Install toolchain").
+      KARTE_NIGHTLY: nightly-2026-10-07
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install nightly-2026-10-07 --profile minimal --component rust-src
+          rustup component add rust-src --toolchain nightly-2026-10-07
+          rustup target add x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: x86-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: x86-cargo-
+
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin ovmf xorriso mtools dosfstools e2fsprogs
+
+      - name: Run x86_64 integration tests
+        run: bash scripts/run-tests-x86_64.sh --timeout 90
+
   smp-test:
     runs-on: ubuntu-latest
     needs: build-riscv
@@ -245,7 +295,13 @@ jobs:
           restore-keys: riscv-cargo-
 
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc gcc-riscv64-linux-gnu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu
+          # Ubuntu >= 25.10 ships qemu-system-riscv64 in its own package
+          # (qemu-system-riscv); older releases keep it in qemu-system-misc.
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          command -v qemu-system-riscv64
 
       - name: SMP boot test
         run: |

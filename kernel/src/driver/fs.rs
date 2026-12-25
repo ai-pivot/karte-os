@@ -387,7 +387,7 @@ pub fn delete_file(name: &str) -> Result<(), ()> {
 // ─── VFS Abstraction ────────────────────────────────────────────────
 
 /// Maximum number of open file descriptors per process
-pub const MAX_FDS: usize = 32;
+pub const MAX_FDS: usize = 128;
 
 /// File open flags
 pub const O_RDONLY: u32 = 0;
@@ -674,6 +674,8 @@ pub enum FdType {
     /// /dev/urandom — reads return cryptographic-quality random bytes,
     /// writes are discarded. Required by SQLite WAL mode for nonce generation.
     Urandom,
+    /// Built-in character device (/dev/null, /dev/zero, /dev/tty).
+    CharDev(crate::driver::devfs::CharDevKind),
     /// eventfd — for Go runtime polling.
     #[cfg(target_arch = "x86_64")]
     Eventfd,
@@ -709,10 +711,15 @@ pub struct FileDescriptor {
     pub fd_num: usize,
 }
 
-/// Per-process file descriptor table
+/// Per-process file descriptor table.
+///
+/// Backed by a heap-allocated boxed slice: a stack-allocated
+/// `[Option<FileDescriptor>; MAX_FDS]` is ~11KB at MAX_FDS=128 and overflows a
+/// small kernel stack when constructed by value (this actually happened on
+/// CI with the 16KB RISC-V boot stack: `FdTable::new()` smashed .bss).
 #[derive(Clone)]
 pub struct FdTable {
-    fds: [Option<FileDescriptor>; MAX_FDS],
+    fds: alloc::boxed::Box<[Option<FileDescriptor>]>,
 }
 
 impl FileDescriptor {
@@ -740,6 +747,10 @@ impl FileDescriptor {
             FdType::Timerfd => crate::syscall::epoll::timerfd_peek(self.fd_num),
             #[cfg(target_arch = "x86_64")]
             FdType::Epoll => false,
+            FdType::CharDev(kind) => match kind {
+                crate::driver::devfs::CharDevKind::Tty => crate::driver::tty::has_input(),
+                _ => false,
+            },
             FdType::PipeWrite
             | FdType::File
             | FdType::FakeFile(_)
@@ -763,6 +774,7 @@ impl FileDescriptor {
             FdType::Stdio => self.name != "stdin",
             FdType::PipeWrite => true,
             FdType::PipeRead | FdType::Eventfd | FdType::Epoll | FdType::Timerfd => false,
+            FdType::CharDev(_) => true,
             FdType::File
             | FdType::FakeFile(_)
             | FdType::VirtualFile
@@ -778,6 +790,7 @@ impl FileDescriptor {
             FdType::Stdio => self.name != "stdin",
             FdType::PipeWrite => true,
             FdType::PipeRead => false,
+            FdType::CharDev(_) => true,
             FdType::File
             | FdType::FakeFile(_)
             | FdType::VirtualFile
@@ -793,9 +806,19 @@ impl FileDescriptor {
 }
 
 impl FdTable {
+    /// Iterate the valid descriptors: `(fd_number, &FileDescriptor)`.
+    pub fn iter_valid(&self) -> impl Iterator<Item = (usize, &FileDescriptor)> {
+        self.fds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|d| (i, d)))
+    }
+
     pub fn new() -> Self {
+        let mut v: alloc::vec::Vec<Option<FileDescriptor>> = alloc::vec::Vec::new();
+        v.resize_with(MAX_FDS, || None);
         let mut table = FdTable {
-            fds: core::array::from_fn(|_| None),
+            fds: v.into_boxed_slice(),
         };
         // Pre-allocate stdin/stdout/stderr slots as Stdio type
         table.fds[0] = Some(FileDescriptor {
@@ -903,6 +926,30 @@ impl FdTable {
                     fd_type: FdType::FakeFile(alloc::vec![]),
                     pipe_id: None,
                     fd_num: 0,
+                });
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Allocate an fd for a built-in character device.
+    pub fn alloc_char_dev(
+        &mut self,
+        name: &str,
+        flags: u32,
+        kind: crate::driver::devfs::CharDevKind,
+    ) -> Option<usize> {
+        for (i, slot) in self.fds.iter_mut().enumerate() {
+            if slot.is_none() || !slot.as_ref().map(|f| f.valid).unwrap_or(false) {
+                *slot = Some(FileDescriptor {
+                    name: alloc::string::String::from(name),
+                    pos: 0,
+                    flags,
+                    valid: true,
+                    fd_type: FdType::CharDev(kind),
+                    pipe_id: None,
+                    fd_num: i,
                 });
                 return Some(i);
             }

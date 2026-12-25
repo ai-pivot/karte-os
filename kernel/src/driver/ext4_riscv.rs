@@ -18,12 +18,12 @@ static WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn block_read(sector: usize, buf: &mut [u8]) -> Result<(), &'static str> {
     READ_COUNT.fetch_add(1, Ordering::Relaxed);
-    crate::driver::virtio::read_block(sector, buf)
+    crate::driver::block::read_sector(sector, buf)
 }
 
 fn block_write(sector: usize, buf: &[u8]) -> Result<(), &'static str> {
     WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
-    crate::driver::virtio::write_block(sector, buf)
+    crate::driver::block::write_sector(sector, buf)
 }
 
 pub struct KarteBlockDevice;

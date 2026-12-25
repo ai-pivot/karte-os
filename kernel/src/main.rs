@@ -48,30 +48,57 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
 
     #[cfg(target_arch = "x86_64")]
     {
+        // On x86_64 the two kmain arguments are the Multiboot2 registers that
+        // GRUB handed to `_start`: EDI = multiboot2 magic, ESI = info address
+        // (named hartid/dtb_ptr for the shared signature).
         crate::arch::uart::init_uart();
         crate::driver::vga::init();
 
-        // Parse multiboot2 info to get actual RAM size.
-        // kmain params: EDI=multiboot2_magic, ESI=multiboot2_info_addr
-        let (_mb2_magic, mb2_info) = (hartid, dtb_ptr);
-        let (_mem_lower, mem_upper_kb) = crate::arch::multiboot2::parse_memory_size(mb2_info);
-        if mem_upper_kb > 0 {
-            // mem_upper_kb = KB of RAM above 1MB.
-            // Total RAM = 1MB (below) + mem_upper_kb KB (above).
-            // Leave 2MB for kernel/code start area.
-            let total_ram = 1024 * 1024 + (mem_upper_kb as usize) * 1024;
+        let mb2 = crate::arch::multiboot2::parse(dtb_ptr, hartid);
+        if !mb2.magic_ok {
             crate::console_println!(
-                "[init] Multiboot2 memory: {} MB total",
+                "[init] WARNING: multiboot2 magic mismatch: {:#x} (want {:#x})",
+                hartid,
+                crate::arch::multiboot2::MULTIBOOT2_BOOTLOADER_MAGIC
+            );
+        }
+        if mb2.region_count > 0 {
+            // Preferred path: authoritative memory map (multiboot2 tag 6,
+            // E820 equivalent). Holes/reserved regions are never allocated.
+            let mut regions = [(0usize, 0usize); crate::arch::multiboot2::MAX_MEMORY_REGIONS];
+            for i in 0..mb2.region_count {
+                regions[i] = (mb2.regions[i].base, mb2.regions[i].len);
+            }
+            crate::console_println!(
+                "[init] Multiboot2 memory map: {} usable regions, top={:#x}, acpi_rsdp={}",
+                mb2.region_count,
+                mb2.max_region_end(),
+                mb2.has_acpi_rsdp
+            );
+            mm::pmm::init_with_regions(&regions[..mb2.region_count]);
+        } else if mb2.mem_upper_kb > 0 {
+            // Fallback: legacy basic meminfo (tag 4) assumes contiguous RAM.
+            let total_ram = 1024 * 1024 + (mb2.mem_upper_kb as usize) * 1024;
+            crate::console_println!(
+                "[init] Multiboot2 basic meminfo: {} MB total (no memory-map tag)",
                 total_ram / 1024 / 1024
             );
             mm::pmm::init_with_size(total_ram - 0x0020_0000);
         } else {
-            mm::pmm::init();
+            crate::console_println!("[init] No multiboot2 memory info — PMM 128MB fallback");
+            mm::pmm::init_with_size(128 * 1024 * 1024);
         }
     }
 
     crate::console_println!("=== KarteOS v0.2.0 ===");
+    #[cfg(target_arch = "riscv64")]
     crate::console_println!("  Booting on hart {}", hartid);
+    #[cfg(target_arch = "x86_64")]
+    crate::console_println!(
+        "  Booting via multiboot2 (magic={:#x}, info={:#x})",
+        hartid,
+        dtb_ptr
+    );
 
     // Initialize kernel logger before any subsystem that uses `log::`
     crate::kernel_log::init();
@@ -102,6 +129,8 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         crate::mm::vmm::run_tests();
         crate::mm::heap::run_tests();
         crate::driver::fs::run_tests();
+        crate::driver::block::run_tests();
+        crate::driver::devfs::run_tests();
         crate::capability::run_tests();
         crate::drt::run_tests();
         crate::mcp_cb::run_tests();
@@ -114,6 +143,7 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         crate::ota::run_tests();
         crate::model::run_tests();
         crate::tokpipe::run_tests();
+        crate::net::stats::run_tests();
         crate::sync::spinlock::run_tests();
         crate::sync::int_spinlock::run_tests();
         crate::sync::mutex::run_tests();
@@ -153,50 +183,85 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         {
             crate::console_println!("[init] Probing VirtIO devices...");
             driver::virtio::probe_virtio_devices();
+            // Register the VirtIO MMIO disk in the unified block layer so
+            // ext4/fat32 reach it through driver::block (no driver hardcoding).
+            crate::driver::block::register_block_device(&crate::driver::block::VirtIOBlock);
         }
 
         #[cfg(target_arch = "x86_64")]
         {
+            crate::console_println!("[init] Parsing ACPI tables...");
+            crate::arch::acpi::init();
+
             crate::console_println!("[init] Probing PCI devices...");
             arch::pci::init();
 
-            // Try AHCI (SATA) first, then VirtIO block device
-            if let Some(ahci_dev) = arch::pci::find_ahci() {
+            // Block device priority: NVMe (fastest) -> AHCI/SATA -> VirtIO-blk.
+            // The first device that initializes is registered in the unified
+            // block layer (driver::block) as the system disk.
+            // ---- NVMe ----
+            if let Some(nvme_dev) = arch::pci::find_nvme() {
                 crate::console_println!(
-                    "[pci] Found AHCI controller at {:02x}:{:02x}.{} bars=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
-                    ahci_dev.bus,
-                    ahci_dev.device,
-                    ahci_dev.function,
-                    ahci_dev.bars[0],
-                    ahci_dev.bars[1],
-                    ahci_dev.bars[2],
-                    ahci_dev.bars[3],
-                    ahci_dev.bars[4],
-                    ahci_dev.bars[5]
+                    "[pci] Found NVMe controller at {:02x}:{:02x}.{} bars=[{:#x},{:#x}]",
+                    nvme_dev.bus,
+                    nvme_dev.device,
+                    nvme_dev.function,
+                    nvme_dev.bars[0],
+                    nvme_dev.bars[1]
                 );
+                nvme_dev.enable();
+                let bar0 = nvme_dev.bar_address(0) as usize;
+                let bar0_size = nvme_dev.bar_size(0) as usize;
+                crate::console_println!("[pci] NVMe BAR0: {:#x}, size={:#x}", bar0, bar0_size);
+                if bar0 != 0 {
+                    match crate::driver::nvme::init(bar0, bar0_size) {
+                        Ok(()) => crate::console_println!("[pci] NVMe controller initialized"),
+                        Err(e) => crate::console_println!("[pci] NVMe init failed: {}", e),
+                    }
+                }
+            }
 
-                ahci_dev.enable();
-
-                // AHCI uses BAR5 (Memory-Mapped I/O)
-                let abar = ahci_dev.bar_address(5) as usize;
-                let abar_size = ahci_dev.bar_size(5) as usize;
-
-                crate::console_println!("[pci] ABAR (BAR5): {:#x}, size={:#x}", abar, abar_size);
-
-                if abar != 0 {
-                    match crate::driver::ahci::init(abar, abar_size) {
-                        Ok(()) => {
-                            crate::console_println!("[pci] AHCI controller initialized");
-                        }
-                        Err(e) => {
-                            crate::console_println!("[pci] AHCI init failed: {}", e);
+            // ---- AHCI (SATA) ----
+            if !crate::driver::nvme::is_available() {
+                if let Some(ahci_dev) = arch::pci::find_ahci() {
+                    crate::console_println!(
+                        "[pci] Found AHCI controller at {:02x}:{:02x}.{} bars=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
+                        ahci_dev.bus,
+                        ahci_dev.device,
+                        ahci_dev.function,
+                        ahci_dev.bars[0],
+                        ahci_dev.bars[1],
+                        ahci_dev.bars[2],
+                        ahci_dev.bars[3],
+                        ahci_dev.bars[4],
+                        ahci_dev.bars[5]
+                    );
+                    ahci_dev.enable();
+                    let abar = ahci_dev.bar_address(5) as usize;
+                    let abar_size = ahci_dev.bar_size(5) as usize;
+                    crate::console_println!(
+                        "[pci] ABAR (BAR5): {:#x}, size={:#x}",
+                        abar,
+                        abar_size
+                    );
+                    if abar != 0 {
+                        match crate::driver::ahci::init(abar, abar_size) {
+                            Ok(()) => {
+                                crate::console_println!("[pci] AHCI controller initialized");
+                                crate::driver::block::register_block_device(
+                                    &crate::driver::block::AhciBlockDevice,
+                                );
+                            }
+                            Err(e) => {
+                                crate::console_println!("[pci] AHCI init failed: {}", e);
+                            }
                         }
                     }
                 }
             }
 
-            if !crate::driver::ahci::is_available() {
-                // Fall back to VirtIO block device if no AHCI
+            // ---- VirtIO-blk (QEMU fallback) ----
+            if crate::driver::block::get_block_device().is_none() {
                 if let Some(virtio_blk) = arch::pci::find_virtio_blk() {
                     crate::console_println!(
                         "[pci] Found VirtIO block device at {:02x}:{:02x}.{} bars=[{:#x},{:#x},{:#x}]",
@@ -207,26 +272,25 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
                         virtio_blk.bars[1],
                         virtio_blk.bars[2]
                     );
-
                     virtio_blk.enable();
-
                     let bar0 = virtio_blk.bars[0];
                     let is_io = (bar0 & 1) == 1;
                     let bar_addr = virtio_blk.bar_address(0) as usize;
                     let bar_size = virtio_blk.bar_size(0) as usize;
-
                     crate::console_println!(
                         "[pci] BAR0: {:#x} ({}), size={:#x}",
                         bar_addr,
                         if is_io { "I/O" } else { "MMIO" },
                         bar_size
                     );
-
                     if is_io && bar_addr != 0 {
                         let io_base = (bar_addr & 0xFFFC) as u16;
                         match arch::virtio_blk::init(io_base) {
                             Ok(()) => {
                                 crate::console_println!("[pci] VirtIO block device initialized");
+                                crate::driver::block::register_block_device(
+                                    &crate::driver::block::VirtioBlkDevice,
+                                );
                             }
                             Err(e) => {
                                 crate::console_println!("[pci] VirtIO init failed: {}", e);
@@ -239,37 +303,6 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
             // Initialize PS/2 keyboard
             crate::console_println!("[init] Initializing PS/2 keyboard...");
             crate::driver::keyboard::init();
-
-            // Try NVMe first (fastest), then AHCI (SATA), then VirtIO block
-            if let Some(nvme_dev) = arch::pci::find_nvme() {
-                crate::console_println!(
-                    "[pci] Found NVMe controller at {:02x}:{:02x}.{} bars=[{:#x},{:#x}]",
-                    nvme_dev.bus,
-                    nvme_dev.device,
-                    nvme_dev.function,
-                    nvme_dev.bars[0],
-                    nvme_dev.bars[1]
-                );
-
-                nvme_dev.enable();
-
-                // NVMe uses BAR0 (Memory-Mapped I/O)
-                let bar0 = nvme_dev.bar_address(0) as usize;
-                let bar0_size = nvme_dev.bar_size(0) as usize;
-
-                crate::console_println!("[pci] NVMe BAR0: {:#x}, size={:#x}", bar0, bar0_size);
-
-                if bar0 != 0 {
-                    match crate::driver::nvme::init(bar0, bar0_size) {
-                        Ok(()) => {
-                            crate::console_println!("[pci] NVMe controller initialized");
-                        }
-                        Err(e) => {
-                            crate::console_println!("[pci] NVMe init failed: {}", e);
-                        }
-                    }
-                }
-            }
         }
 
         crate::console_println!("[init] Initializing filesystem...");
@@ -306,7 +339,10 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             crate::console_println!("[init] Starting secondary harts...");
-            arch::smp::start_secondary_harts(1);
+            // Real LAPIC IDs come from the ACPI MADT. Without ACPI, stay
+            // single-core (never guess sequential APIC IDs on real hardware).
+            let lapic_ids = crate::arch::acpi::lapic_ids();
+            arch::smp::start_secondary_harts(&lapic_ids);
         }
 
         crate::console_println!("[init] Initializing scheduler...");

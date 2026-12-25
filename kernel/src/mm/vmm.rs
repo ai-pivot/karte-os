@@ -33,6 +33,9 @@ bitflags! {
         const URW  = Self::KRW.bits() | Self::U.bits();
         const UX   = Self::V.bits() | Self::X.bits() | Self::U.bits();
         const UR   = Self::V.bits() | Self::R.bits() | Self::U.bits();
+
+        /// Kernel-only MMIO mapping (device registers / framebuffer).
+        const MMIO = Self::V.bits() | Self::R.bits() | Self::W.bits();
     }
 }
 
@@ -59,6 +62,15 @@ bitflags! {
         const URW  = Self::PRESENT.bits() | Self::WRITABLE.bits() | Self::USER.bits();
         const UR   = Self::PRESENT.bits() | Self::USER.bits(); // read-only user
         const UX   = Self::PRESENT.bits() | Self::USER.bits(); // execute only user (no NX)
+
+        /// Kernel-only MMIO mapping: uncached (PCD|PWT), non-executable.
+        /// Used for device BARs and framebuffers — never map device memory
+        /// with the default WB-cached `KRWX`.
+        const MMIO = Self::PRESENT.bits()
+            | Self::WRITABLE.bits()
+            | Self::PCD.bits()
+            | Self::PWT.bits()
+            | Self::NX.bits();
     }
 }
 
@@ -351,8 +363,70 @@ pub fn identity_map_2mb(root: &mut PageTable, start: usize, end: usize, flags: P
 
 static mut KERNEL_PAGE_TABLE: *mut PageTable = core::ptr::null_mut();
 
+/// Identity-map a physical MMIO range into `root` with MMIO cache attributes.
+///
+/// Unlike `identity_map_2mb`, this is 4KB granular so a device BAR that does
+/// not sit inside the fixed `0xFE000000..0xFF000000` window (e.g. a VGA LFB
+/// at `0xE0000000`) can be mapped on demand.
+pub fn map_mmio_range(root: &mut PageTable, start: usize, end: usize) {
+    let start_page = start & !(PAGE_SIZE - 1);
+    let end_page = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let mut addr = start_page;
+    while addr < end_page {
+        map(root, addr, addr, PTEFlags::MMIO);
+        addr += PAGE_SIZE;
+    }
+}
+
+/// Idempotently identity-map a physical MMIO range into the live kernel page
+/// table and flush the TLB. Returns an error for an empty/overflowing range.
+pub fn map_mmio(phys: usize, size: usize) -> Result<(), &'static str> {
+    if size == 0 {
+        return Err("mmio: zero size");
+    }
+    let end = phys.checked_add(size).ok_or("mmio: address overflow")?;
+    let root =
+        unsafe { KERNEL_PAGE_TABLE.as_mut() }.ok_or("mmio: kernel page table not initialized")?;
+    map_mmio_range(root, phys, end);
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::trap::flush_tlb();
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::platform::flush_tlb();
+    Ok(())
+}
+
 pub fn get_kernel_page_table() -> &'static mut PageTable {
     unsafe { &mut *KERNEL_PAGE_TABLE }
+}
+
+/// Ensure `[start, end)` is identity-mapped (4KB, cached RW kernel pages) in
+/// the live kernel page table. Splits huge pages when necessary; flushes the
+/// TLB if anything new was mapped.
+///
+/// Needed for firmware tables (ACPI) that may sit outside the initial
+/// `0..total_memory` identity map.
+pub fn ensure_identity_mapped(start: usize, end: usize) {
+    let start_page = start & !(PAGE_SIZE - 1);
+    let end_page = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let root = match unsafe { KERNEL_PAGE_TABLE.as_mut() } {
+        Some(r) => r,
+        None => return,
+    };
+    let mut addr = start_page;
+    let mut mapped_any = false;
+    while addr < end_page {
+        if translate_user(root, addr).is_none() {
+            map(root, addr, addr, PTEFlags::KRW);
+            mapped_any = true;
+        }
+        addr += PAGE_SIZE;
+    }
+    if mapped_any {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::trap::flush_tlb();
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::platform::flush_tlb();
+    }
 }
 
 /// Get the physical address of the kernel page table root (for CR3 loading).
@@ -681,6 +755,27 @@ pub fn run_tests() {
     crate::test::run_test("vmm_pte_ppn", || {
         let pte = PTE::new(0xABCD, PTEFlags::KRW);
         pte.ppn() == 0xABCD
+    });
+
+    // MMIO mappings must be uncached (PCD|PWT) and non-executable (NX).
+    #[cfg(target_arch = "x86_64")]
+    crate::test::run_test("vmm_mmio_flags_uncached_nx", || {
+        let root = PageTable::zeroed();
+        let phys = 0xE000_0000usize;
+        map_mmio_range(root, phys, phys + 0x2000);
+        let f = match debug_pte(root, phys) {
+            Some(pte) => PTEFlags::from_bits_truncate(pte),
+            None => return false,
+        };
+        let addrs_ok = translate_user(root, phys) == Some(phys)
+            && translate_user(root, phys + 0x1000) == Some(phys + 0x1000)
+            && translate_user(root, phys + 0x2000).is_none();
+        addrs_ok
+            && f.contains(PTEFlags::PRESENT)
+            && f.contains(PTEFlags::WRITABLE)
+            && f.contains(PTEFlags::PCD)
+            && f.contains(PTEFlags::PWT)
+            && f.contains(PTEFlags::NX)
     });
 
     // ── Corruption detection tests ──

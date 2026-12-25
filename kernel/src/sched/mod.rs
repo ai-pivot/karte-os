@@ -123,6 +123,17 @@ pub static CURRENT_RUNNING: AtomicUsize = AtomicUsize::new(IDLE_SLOT);
 
 static LAST_SCHEDULED: AtomicUsize = AtomicUsize::new(IDLE_SLOT);
 
+/// True once the BSP has installed the first user task (`start_first_task`).
+/// Secondary harts / timer handlers must NOT call `schedule()` before this —
+/// the scheduler has a single global `current` and nothing to switch to yet
+/// (a secondary hart calling schedule() here raced the BSP and produced
+/// "no initial user task" on CI's faster QEMU 10.2).
+static SCHED_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn scheduler_started() -> bool {
+    SCHED_STARTED.load(Ordering::Acquire)
+}
+
 /// Per-task scheduling data. Lives in a heap box whose address is stable for
 /// the whole lifetime of its slot: `__switch` receives a raw pointer to `sp`,
 /// so boxes are only dropped when their slot is REUSED by a new task — never
@@ -923,6 +934,7 @@ pub fn start_first_task() -> ! {
         next
     };
     crate::console_println!("[sched] Switching to next task: {}", next);
+    SCHED_STARTED.store(true, Ordering::Release);
     switch_to(IDLE_SLOT, next);
     idle_loop()
 }

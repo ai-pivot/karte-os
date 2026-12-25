@@ -35,15 +35,20 @@ struct FrameAllocator {
 }
 
 impl FrameAllocator {
-    fn new() -> Self {
+    /// Build the allocator from a list of usable physical regions
+    /// `(base, len)` (E820 / multiboot2 tag 6). Frames outside every usable
+    /// region are marked reserved, so holes (ACPI/PCI/reserved) are never
+    /// handed out.
+    fn from_regions(regions: &[(usize, usize)]) -> Self {
         let kernel_end = unsafe { &_ekernel as *const u8 as usize };
         let start = (kernel_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1); // Align up
-        #[cfg(target_arch = "riscv64")]
-        let mem_size = MEMORY_SIZE;
-        #[cfg(target_arch = "x86_64")]
-        let mem_size = unsafe { MEMORY_SIZE };
-        let end = MEMORY_START + mem_size;
-        let total_frames = (end - start) / PAGE_SIZE;
+        let span_end = regions
+            .iter()
+            .map(|(b, l)| b.saturating_add(*l))
+            .max()
+            .unwrap_or(start)
+            .max(start);
+        let total_frames = (span_end - start) / PAGE_SIZE;
 
         // Calculate bitmap size (in 64-bit words)
         let bitmap_words = (total_frames + 63) / 64;
@@ -52,14 +57,17 @@ impl FrameAllocator {
         // Place bitmap right after kernel, before managed frames
         let bitmap_start = start;
         let managed_start = (bitmap_start + bitmap_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let managed_frames = (end - managed_start) / PAGE_SIZE;
+        let managed_frames = span_end.saturating_sub(managed_start) / PAGE_SIZE;
 
         let bitmap =
             unsafe { core::slice::from_raw_parts_mut(bitmap_start as *mut u64, bitmap_words) };
 
-        // Clear the bitmap — all frames start as free
+        // Everything starts reserved; usable regions clear their bits.
         for word in bitmap.iter_mut() {
-            *word = 0;
+            *word = u64::MAX;
+        }
+        for (base, len) in regions {
+            mark_usable_range(bitmap, managed_start, *base, *len);
         }
 
         let allocator = Self {
@@ -68,8 +76,39 @@ impl FrameAllocator {
             total_frames: managed_frames,
             next_free: 0,
         };
-        allocator.debug_init_info(kernel_end, start, managed_start, end);
+        allocator.debug_init_info(kernel_end, start, managed_start, span_end);
         allocator
+    }
+
+    /// Build from an explicit bitmap (test helper — never touches kernel memory).
+    #[cfg(feature = "test_mode")]
+    fn from_bitmap(start: usize, bitmap: &'static mut [u64], regions: &[(usize, usize)]) -> Self {
+        for word in bitmap.iter_mut() {
+            *word = u64::MAX;
+        }
+        for (base, len) in regions {
+            mark_usable_range(bitmap, start, *base, *len);
+        }
+        let total_frames = bitmap.len() * 64;
+        Self {
+            start,
+            bitmap,
+            total_frames,
+            next_free: 0,
+        }
+    }
+
+    /// Count free (zero) bits in the bitmap.
+    fn free_frames(&self) -> usize {
+        let mut free = 0usize;
+        for i in 0..self.total_frames {
+            let word = i / 64;
+            let bit = i % 64;
+            if self.bitmap[word] & (1u64 << bit) == 0 {
+                free += 1;
+            }
+        }
+        free
     }
 
     #[cfg(debug_assertions)]
@@ -187,27 +226,56 @@ impl FrameAllocator {
     }
 }
 
+/// Clear bitmap bits covering `[base, base + len)` inside the managed span
+/// starting at `start`. Bytes outside every usable region stay marked reserved.
+fn mark_usable_range(bitmap: &mut [u64], start: usize, base: usize, len: usize) {
+    let end = match base.checked_add(len) {
+        Some(e) => e,
+        None => return,
+    };
+    let span_end = start + bitmap.len() * 64 * PAGE_SIZE;
+    let lo = base.max(start);
+    let hi = end.min(span_end);
+    if hi <= lo {
+        return;
+    }
+    let first = (lo - start) / PAGE_SIZE;
+    let last = (hi - start + PAGE_SIZE - 1) / PAGE_SIZE; // exclusive
+    for idx in first..last.min(bitmap.len() * 64) {
+        bitmap[idx / 64] &= !(1u64 << (idx % 64));
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
 pub fn init() {
-    let allocator = FrameAllocator::new();
-    let available_mb = allocator.total_frames * PAGE_SIZE / 1024 / 1024;
+    let allocator = FrameAllocator::from_regions(&[(MEMORY_START, MEMORY_SIZE)]);
+    let available_mb = allocator.free_frames() * PAGE_SIZE / 1024 / 1024;
     *FRAME_ALLOCATOR.lock() = Some(allocator);
     crate::console_println!("[pmm] Initialized: {} MB available", available_mb);
 }
 
 /// Initialize PMM with a specific memory size (x86_64 only).
-/// Called from kmain after parsing multiboot2 info.
+/// Legacy fallback used when only the multiboot2 basic meminfo tag is present.
 #[cfg(target_arch = "x86_64")]
 pub fn init_with_size(mem_size: usize) {
+    init_with_regions(&[(MEMORY_START, mem_size)]);
+}
+
+/// Initialize PMM from a list of usable physical regions (x86_64 tag 6 / E820).
+#[cfg(target_arch = "x86_64")]
+pub fn init_with_regions(regions: &[(usize, usize)]) {
+    let allocator = FrameAllocator::from_regions(regions);
+    let span_end = allocator.start + allocator.total_frames * PAGE_SIZE;
     unsafe {
-        MEMORY_SIZE = mem_size;
+        MEMORY_SIZE = span_end.saturating_sub(MEMORY_START);
     }
-    let allocator = FrameAllocator::new();
-    let available_mb = allocator.total_frames * PAGE_SIZE / 1024 / 1024;
+    let available_mb = allocator.free_frames() * PAGE_SIZE / 1024 / 1024;
     *FRAME_ALLOCATOR.lock() = Some(allocator);
     crate::console_println!(
-        "[pmm] Initialized: {} MB available (total RAM: {} MB)",
+        "[pmm] Initialized: {} MB usable, {} regions, top={:#x}",
         available_mb,
-        mem_size / 1024 / 1024
+        regions.len(),
+        span_end
     );
 }
 
@@ -392,5 +460,31 @@ pub fn run_tests() {
         }
 
         valid
+    });
+
+    // ── Multi-region (E820 / multiboot2 tag 6) classification tests ──
+
+    crate::test::run_test("pmm_mark_usable_range_classification", || {
+        // span: start=0x100000, 4 words -> 256 frames (1MB)
+        let mut bm = [u64::MAX; 4];
+        mark_usable_range(&mut bm, 0x10_0000, 0x10_0000, 0x4000); // first 4 frames usable
+        let free: usize = bm.iter().map(|w| w.count_zeros() as usize).sum();
+        free == 4 && (bm[0] & 0xF) == 0 && (bm[0] & 0x10) != 0
+    });
+
+    crate::test::run_test("pmm_alloc_skips_reserved_holes", || {
+        // Region layout inside span 0x100000..: usable frames 0..2 and 4..6;
+        // frames 2..4 are a reserved hole that must never be handed out.
+        let bm: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 4]));
+        let mut alloc =
+            FrameAllocator::from_bitmap(0x10_0000, bm, &[(0x10_0000, 0x2000), (0x10_4000, 0x2000)]);
+        let mut got = [0usize; 4];
+        for g in got.iter_mut() {
+            *g = match alloc.alloc() {
+                Some(a) => a,
+                None => return false,
+            };
+        }
+        got == [0x10_0000, 0x10_1000, 0x10_4000, 0x10_5000] && alloc.alloc().is_none()
     });
 }

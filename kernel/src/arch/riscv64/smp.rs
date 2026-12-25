@@ -81,34 +81,19 @@ pub fn start_secondary_harts(total_harts: usize) {
     let count = total_harts.min(MAX_HARTS);
 
     for hartid in 1..count {
-        // Allocate 4 pages (16 KB) for the secondary hart stack
+        // Allocate 4 pages (16 KB) for the secondary hart stack — must be
+        // physically CONTIGUOUS (separate alloc_frame() calls are not).
         let stack_pages = 4;
-        let mut stack_base = 0usize;
-        let mut allocated = 0;
-
-        for _ in 0..stack_pages {
-            match crate::mm::pmm::alloc_frame() {
-                Some(f) => {
-                    if allocated == 0 {
-                        stack_base = f;
-                    }
-                    allocated += 1;
-                }
-                None => {
-                    crate::console_println!("[smp] Failed to allocate stack for hart {}", hartid);
-                    break;
-                }
+        let stack_base = match crate::mm::pmm::alloc_contiguous_frames(stack_pages) {
+            Some(base) => base,
+            None => {
+                crate::console_println!(
+                    "[smp] Skipping hart {} — not enough memory for stack",
+                    hartid
+                );
+                continue;
             }
-        }
-
-        if allocated < stack_pages {
-            crate::console_println!(
-                "[smp] Skipping hart {} — not enough memory for stack",
-                hartid
-            );
-            continue;
-        }
-
+        };
         let stack_top = stack_base + stack_pages * crate::mm::pmm::page_size();
 
         {
@@ -221,13 +206,19 @@ extern "C" fn secondary_hart_entry(hartid: usize) -> ! {
 
     crate::console_println!("[smp] Hart {} online", hartid);
 
-    // Enter the scheduling loop — timer interrupts will trigger schedule()
-    // which will find Ready tasks and run them on this hart
+    // The scheduler runs on the BSP only. It has a single global `current`,
+    // so letting extra harts call schedule() is a data race — and before the
+    // BSP installs the first task it panics ("no initial user task").
+    // Secondary harts stay online taking timer interrupts and idling.
+    crate::console_println!(
+        "[smp] Hart {} online, idle (BSP runs the scheduler)",
+        hartid
+    );
     loop {
-        // Try to pick up a Ready task
-        crate::sched::schedule();
-        // If no task was found, wait for next interrupt (timer or IPI)
-        unsafe { core::arch::asm!("wfi") };
+        unsafe {
+            riscv::register::sstatus::set_sie();
+            core::arch::asm!("wfi");
+        }
     }
 }
 

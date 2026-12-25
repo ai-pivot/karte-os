@@ -398,9 +398,10 @@ fn translate_x86_64(id: usize, args: [usize; 6]) -> Option<Translation> {
 
         // ─── Time ────────────────────────────────────────────
         L_GETTIMEOFDAY => {
-            // gettimeofday(tv, tz) — return fake time based on uptime
+            // gettimeofday(tv, tz) — wall clock (RTC when available, else
+            // FAKE_EPOCH + uptime).
             let uptime_ms = crate::arch::platform::uptime_ms();
-            let tv_sec = (uptime_ms / 1000 + super::FAKE_EPOCH) as i64;
+            let tv_sec = super::realtime_secs();
             let tv_usec = ((uptime_ms % 1000) * 1000) as i64;
             if args[0] != 0 {
                 let tv_ptr = args[0];
@@ -426,7 +427,7 @@ fn translate_x86_64(id: usize, args: [usize; 6]) -> Option<Translation> {
                 let uptime_ms = crate::arch::platform::uptime_ms();
                 let (secs, nsecs) = match clockid {
                     CLOCK_REALTIME | CLOCK_REALTIME_COARSE => (
-                        (super::FAKE_EPOCH + uptime_ms / 1000) as i64,
+                        super::realtime_secs(),
                         ((uptime_ms % 1000) * 1_000_000) as i64,
                     ),
                     CLOCK_MONOTONIC
@@ -471,7 +472,7 @@ fn translate_x86_64(id: usize, args: [usize; 6]) -> Option<Translation> {
             Some(Translation::Handled(0))
         }
         L_TIME => {
-            let now = (super::FAKE_EPOCH + crate::arch::platform::uptime_ms() / 1000) as i64;
+            let now = super::realtime_secs();
             if args[0] != 0 {
                 crate::syscall::user_write::<i64>(args[0], now);
             }
@@ -531,7 +532,7 @@ fn translate_x86_64(id: usize, args: [usize; 6]) -> Option<Translation> {
         L_PTRACE => Some(Translation::Handled(super::ERR_INVAL)),
         L_TKILL | L_TGKILL => Some(Translation::Handled(0)), // stub
         L_GET_RANDOM => Some(Translation::Dispatch {
-            karte_nr: 114, // LINUX_GETRANDOM
+            karte_nr: 116, // LINUX_GETRANDOM
             args,
         }),
         L_GETRUSAGE => Some(Translation::Handled(0)),

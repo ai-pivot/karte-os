@@ -8,16 +8,18 @@ pub fn console_putchar(c: u8) {
     crate::arch::platform::console_putchar(c);
 }
 
-/// Print a raw string to the console.
+/// Print a raw string to the console. The console lock is held for the whole
+/// string so lines from different CPUs do not interleave.
 pub fn print(s: &str) {
+    let _guard = crate::arch::platform::console_lock();
     for byte in s.bytes() {
         // Write to log buffer first (lock-free, never fails)
         crate::kernel_log::log_write_byte(byte);
-        // Then write to UART + VGA
+        // Then write to UART + VGA (lock already held)
         if byte == b'\n' {
-            console_putchar(b'\r');
+            crate::arch::platform::console_putchar_unlocked(b'\r');
         }
-        console_putchar(byte);
+        crate::arch::platform::console_putchar_unlocked(byte);
     }
 }
 

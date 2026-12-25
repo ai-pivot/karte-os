@@ -382,9 +382,44 @@ pub fn vma_remove_range(root: usize, start: usize, end: usize) {
     });
 }
 
-/// Update prot for all VMA entries overlapping [start, end).
+/// Split VMA entries so that boundaries align with `[start, end)` WITHOUT
+/// removing or deactivating entries that lie fully inside the range.
+fn split_around_range(
+    vmas: &mut [VmaRegion; MAX_VMAS],
+    start: usize,
+    end: usize,
+) -> Result<(), ()> {
+    for i in 0..MAX_VMAS {
+        let vma = &vmas[i];
+        if !vma.active || vma.start >= end || vma.end <= start {
+            continue;
+        }
+        let vma_end = vma.end;
+        let vma_prot = vma.prot;
+        if vma.start < start && vma.end > end {
+            // VMA contains the range: [vma_start, start) + [start, end) + [end, vma_end)
+            vmas[i].end = start;
+            insert_vma(vmas, start, end, vma_prot)?;
+            insert_vma(vmas, end, vma_end, vma_prot)?;
+        } else if vma.start < start {
+            // Overlaps tail: [vma_start, start) + [start, vma_end)
+            vmas[i].end = start;
+            insert_vma(vmas, start, vma_end, vma_prot)?;
+        } else if vma.end > end {
+            // Overlaps head: [vma_start, end) + [end, vma_end)
+            vmas[i].end = end;
+            insert_vma(vmas, end, vma_end, vma_prot)?;
+        }
+        // Fully inside [start, end): leave the entry for the caller to update.
+    }
+    Ok(())
+}
+
+/// Update prot for the `[start, end)` sub-range of overlapping VMAs.
+/// Splits entries first, so only the touched sub-range changes prot.
 pub fn vma_update_prot(root: usize, start: usize, end: usize, new_prot: usize) {
     let _ = with_state(root, |state| {
+        let _ = split_around_range(&mut state.vmas, start, end);
         for vma in state.vmas.iter_mut() {
             if vma.active && vma.start < end && vma.end > start {
                 vma.prot = new_prot;

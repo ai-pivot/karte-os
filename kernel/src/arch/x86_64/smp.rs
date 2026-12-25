@@ -14,6 +14,8 @@
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use alloc::vec::Vec;
+
 use crate::mm::pmm;
 
 /// Trampoline target physical address (page 0x07 = 0x7000).
@@ -66,28 +68,41 @@ pub fn init_bsp(_cpu_id: usize) {
 
 /// Start secondary CPUs (APs — Application Processors).
 ///
+/// `apic_ids` is the list of LAPIC IDs from the ACPI MADT (including the
+/// BSP). Entries equal to the BSP's LAPIC ID are skipped; at most 3 APs are
+/// started (MAX_CPUS = 4).
+///
 /// For each AP:
 /// 1. Allocate a kernel stack
 /// 2. Copy trampoline code to 0x7000
 /// 3. Fill in trampoline data (stack, entry, CR3, CPU ID)
 /// 4. Send INIT IPI → wait → SIPI → wait
 /// 5. Wait for AP to increment ACTIVE_CPUS
-pub fn start_secondary_harts(total: usize) {
-    if total <= 1 {
+pub fn start_secondary_harts(apic_ids: &[u32]) {
+    let bsp = BSP_LAPIC_ID.load(Ordering::Relaxed) as u32;
+    let mut aps: Vec<u32> = Vec::new();
+    for id in apic_ids {
+        if *id != bsp && !aps.contains(id) {
+            aps.push(*id);
+        }
+    }
+    if aps.len() > 3 {
+        crate::console_println!(
+            "[smp] Warning: {} APs reported by MADT, max supported is 3",
+            aps.len()
+        );
+        aps.truncate(3);
+    }
+    if aps.is_empty() {
         crate::console_println!("[smp] Single core mode (BSP only)");
         return;
     }
-
-    let num_aps = total - 1;
-    if num_aps > 3 {
-        crate::console_println!(
-            "[smp] Warning: requested {} APs, max supported is 3",
-            num_aps
-        );
-    }
-    let num_aps = num_aps.min(3);
-
-    crate::console_println!("[smp] Starting {} secondary CPUs...", num_aps);
+    let total = 1 + aps.len();
+    crate::console_println!(
+        "[smp] Starting {} secondary CPUs (MADT LAPIC IDs: {:?})...",
+        aps.len(),
+        aps
+    );
 
     // Get trampoline code size and copy to 0x7000
     let tramp_start = unsafe { core::ptr::addr_of!(ap_trampoline_start) as usize };
@@ -122,17 +137,15 @@ pub fn start_secondary_harts(total: usize) {
     };
 
     // Start each AP
-    for ap_idx in 0..num_aps {
+    for (ap_idx, target_apic_id) in aps.iter().copied().enumerate() {
         let cpu_id = ap_idx + 1; // CPU 0 = BSP
 
-        // Allocate AP kernel stack
-        let stack_base = pmm::alloc_frame().unwrap_or(0);
+        // Allocate AP kernel stack — must be physically CONTIGUOUS pages
+        // (a stack that points across unrelated frames corrupts memory).
+        let stack_base = pmm::alloc_contiguous_frames(AP_STACK_PAGES).unwrap_or(0);
         if stack_base == 0 {
             crate::console_println!("[smp] Failed to allocate stack for CPU {}", cpu_id);
             continue;
-        }
-        for _ in 1..AP_STACK_PAGES {
-            pmm::alloc_frame();
         }
         let stack_top = stack_base + AP_STACK_PAGES * pmm::page_size();
         unsafe {
@@ -151,10 +164,7 @@ pub fn start_secondary_harts(total: usize) {
             ptr::write_volatile((data_base + OFF_CPU_ID) as *mut u64, cpu_id as u64);
         }
 
-        // Determine target LAPIC ID
-        // Assume APIC IDs are sequential: BSP=0, AP1=1, AP2=2, etc.
-        // This works for QEMU. Real hardware needs ACPI MADT parsing.
-        let target_apic_id = cpu_id as u32;
+        // Target LAPIC ID comes from the ACPI MADT — never assume sequential IDs.
         CPU_LAPIC_IDS[cpu_id].store(target_apic_id as usize, Ordering::Relaxed);
 
         crate::console_println!(
@@ -167,29 +177,23 @@ pub fn start_secondary_harts(total: usize) {
         // Send INIT IPI
         crate::arch::lapic::send_init_ipi(target_apic_id);
 
-        // Wait 10ms (use LAPIC timer or simple loop)
-        // Simple delay loop for QEMU
-        for _ in 0..10_000_000 {
-            core::hint::spin_loop();
-        }
+        // Spec: wait ~10ms after INIT before the first SIPI.
+        busy_wait_us(10_000);
 
         // Send STARTUP IPI (vector = 0x07 → AP starts at 0x7000)
         crate::arch::lapic::send_startup_ipi(target_apic_id, TRAMPOLINE_VECTOR);
 
-        // Wait 200μs
-        for _ in 0..200_000 {
-            core::hint::spin_loop();
-        }
-
-        // Send second SIPI (Intel spec recommends)
+        // Wait ~200μs, then send the second SIPI (Intel recommends two).
+        busy_wait_us(200);
         crate::arch::lapic::send_startup_ipi(target_apic_id, TRAMPOLINE_VECTOR);
 
-        // Wait for AP to come online
+        // Wait up to ~2s for the AP to come online (time-based — a spin count
+        // is unusable in TCG where PAUSE costs a CPU loop exit).
         let expected = 1 + ap_idx + 1;
-        let mut timeout = 10_000_000;
-        while ACTIVE_CPUS.load(Ordering::Relaxed) < expected && timeout > 0 {
-            core::hint::spin_loop();
-            timeout -= 1;
+        let mut waited_us = 0u64;
+        while ACTIVE_CPUS.load(Ordering::Relaxed) < expected && waited_us < 2_000_000 {
+            busy_wait_us(1000);
+            waited_us += 1000;
         }
 
         if ACTIVE_CPUS.load(Ordering::Relaxed) >= expected {
@@ -204,6 +208,22 @@ pub fn start_secondary_harts(total: usize) {
         ACTIVE_CPUS.load(Ordering::Relaxed),
         total
     );
+}
+
+#[inline]
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Rough busy-wait. The TSC is assumed to be ≥1 GHz (QEMU's TSC tracks the
+/// host clock); multiply by 3 so a 3 GHz host still waits at least `us`
+/// microseconds. Only used for short hardware delays (INIT→SIPI is 10 ms).
+fn busy_wait_us(us: u64) {
+    let start = rdtsc();
+    let cycles = us.saturating_mul(3000);
+    while rdtsc().wrapping_sub(start) < cycles {
+        core::hint::spin_loop();
+    }
 }
 
 /// AP (Application Processor) entry point.
@@ -242,11 +262,14 @@ extern "C" fn secondary_cpu_entry(cpu_id: usize) -> ! {
     // Enable interrupts
     x86_64::instructions::interrupts::enable();
 
-    // Enter the scheduling loop
-    crate::console_println!("[smp] CPU {} entering scheduler", cpu_id);
+    // The scheduler currently runs on the BSP only: x86 AP entries have not
+    // been audited for concurrent scheduling (per-CPU current task, TLB
+    // shootdown, per-CPU GDT/TSS/GS state). APs stay online in an
+    // interrupt-driven idle loop (they take timers/IPIs and count as active)
+    // until SMP scheduling is enabled deliberately.
+    crate::console_println!("[smp] CPU {} online, idle (BSP runs the scheduler)", cpu_id);
     loop {
-        crate::sched::schedule();
-        x86_64::instructions::hlt();
+        x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
 
