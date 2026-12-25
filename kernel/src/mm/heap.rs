@@ -33,10 +33,13 @@ unsafe impl core::alloc::GlobalAlloc for IrqSafeHeap {
         let result = self.inner.lock().allocate_first_fit(layout);
         crate::arch::platform::irq_restore(irq_was_enabled);
         if result.is_err() {
+            let (used, free) = stats();
             crate::console_println!(
-                "[alloc] FAIL size={} align={}",
+                "[alloc] FAIL size={} align={} (heap used={} free={})",
                 layout.size(),
-                layout.align()
+                layout.align(),
+                used,
+                free
             );
         }
         result.map_or(core::ptr::null_mut(), |p| p.as_ptr())
@@ -62,6 +65,12 @@ pub fn heap_start() -> usize {
 }
 pub fn heap_size() -> usize {
     unsafe { HEAP_SIZE }
+}
+
+/// (used, free) heap bytes — diagnostics only.
+pub fn stats() -> (usize, usize) {
+    let heap = HEAP_ALLOCATOR.inner.lock();
+    (heap.used(), heap.free())
 }
 
 pub fn init() {

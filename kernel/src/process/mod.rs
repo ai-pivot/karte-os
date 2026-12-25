@@ -1831,7 +1831,8 @@ impl Process {
 #[cfg(feature = "test_mode")]
 pub fn run_tests() {
     crate::console_println!("");
-    crate::console_println!("── Process Tests ──");
+    let (hu, hf) = crate::mm::heap::stats();
+    crate::console_println!("── Process Tests ── (heap used={} free={})", hu, hf);
 
     crate::test::run_test("process_set_exit_code_by_index_marks_exited", || {
         let proc = Process::test_dummy(0xDEAD_0000);
