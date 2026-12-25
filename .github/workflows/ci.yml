@@ -94,7 +94,7 @@ jobs:
       - name: Install system deps
         # grub-pc-bin supplies the BIOS GRUB modules that grub-mkrescue embeds;
         # without it the ISO build fails (matched by the local INSTALL.md deps).
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin xorriso mtools
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin ovmf xorriso mtools
 
       - name: Build user programs (x86_64)
         run: cd user && make ARCH=x86_64 clean && make ARCH=x86_64
@@ -258,7 +258,7 @@ jobs:
           restore-keys: x86-cargo-
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin xorriso mtools dosfstools e2fsprogs
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin ovmf xorriso mtools dosfstools e2fsprogs
 
       - name: Run x86_64 integration tests
         run: bash scripts/run-tests-x86_64.sh --timeout 90

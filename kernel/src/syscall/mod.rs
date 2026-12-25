@@ -17,6 +17,19 @@ pub mod epoll;
 /// Fake epoch base for gettimeofday / clock_gettime (2025-06-09 00:00:00 UTC).
 const FAKE_EPOCH: u64 = 1749427200;
 
+/// Wall-clock seconds since the Unix epoch: the x86_64 RTC when readable,
+/// otherwise `FAKE_EPOCH + uptime` (legacy fallback for platforms without a
+/// real-time clock, e.g. riscv64 QEMU).
+pub(crate) fn realtime_secs() -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(t) = crate::arch::rtc::unix_time() {
+            return t as i64;
+        }
+    }
+    (FAKE_EPOCH + crate::arch::platform::uptime_ms() / 1000) as i64
+}
+
 // ─── Syscall numbers ──────────────────────────────────────────────
 
 // Level 1: Core
@@ -1521,10 +1534,9 @@ fn linux_clock_gettime(clockid: usize, tp: usize) -> isize {
 
         let uptime_ms = crate::arch::platform::uptime_ms();
         let (secs, nsecs) = match clockid {
-            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => (
-                (FAKE_EPOCH + uptime_ms / 1000) as i64,
-                ((uptime_ms % 1000) * 1_000_000) as i64,
-            ),
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+                (realtime_secs(), ((uptime_ms % 1000) * 1_000_000) as i64)
+            }
             CLOCK_MONOTONIC
             | CLOCK_MONOTONIC_RAW
             | CLOCK_MONOTONIC_COARSE
@@ -3927,6 +3939,11 @@ pub fn run_tests() {
     crate::test::run_test("syscall_write_unknown_fd_returns_einval", || {
         let buf = [0u8; 8];
         dispatch(SYS_WRITE, [99, buf.as_ptr() as usize, 4, 0, 0, 0]) == ERR_INVAL
+    });
+
+    crate::test::run_test("syscall_realtime_secs_sane", || {
+        // Either the RTC (a real date) or the FAKE_EPOCH fallback, never 0.
+        realtime_secs() >= FAKE_EPOCH as i64
     });
 
     crate::test::run_test("syscall_getpid_returns_valid", || {

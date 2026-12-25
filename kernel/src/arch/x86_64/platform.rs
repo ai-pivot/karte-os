@@ -41,9 +41,10 @@ pub fn irq_restore(flags: usize) {
 
 /// Shut down the system.
 /// Tries multiple methods:
-/// 1. QEMU isa-debug-exit (port 0x501) — works in QEMU
-/// 2. ACPI shutdown — works on real hardware with ACPI
-/// 3. Legacy AT keyboard controller reset — last resort
+/// 1. QEMU isa-debug-exit (port 0x501) — deterministic exit in QEMU
+/// 2. ACPI power-off via the FADT PM1a_CNT/PM1b_CNT block (real hardware)
+/// 3. Common hardcoded PM1 ports (QEMU PIIX4 0x604 / 0xB004 fallback)
+/// 4. Legacy AT keyboard controller reset — last resort
 pub fn shutdown() -> ! {
     // Method 1: QEMU debug exit
     unsafe {
@@ -51,19 +52,20 @@ pub fn shutdown() -> ! {
         port.write(0x31u8);
     }
 
-    // Method 2: ACPI shutdown (via SCI)
-    // Try to write to the PM1a_CNT register (typically at 0x604 for QEMU,
-    // but on real hardware it's read from the FADT table)
-    // For a simple approach, try the common ports:
+    // Method 2: ACPI power-off using the FADT PM1 control block.
+    // (The block address is firmware-defined; 0x604 is only QEMU's PIIX4.)
+    if crate::arch::acpi::poweroff() {
+        // Posted write — give the firmware a moment, then fall through.
+        for _ in 0..10_000_000 {
+            core::hint::spin_loop();
+        }
+    }
+
+    // Method 3: hardcoded PM1 ports as a last-ditch fallback
     unsafe {
-        // Try QEMU's ACPI port (PIIX4 PM)
         let mut pm1a: x86_64::instructions::port::Port<u16> =
             x86_64::instructions::port::Port::new(0x604);
         pm1a.write(0x2000); // SLP_TYP=S5 | SLP_EN
-    }
-
-    // Method 3: Fast ACPI shutdown via I/O port 0xB004 (some machines)
-    unsafe {
         let mut pm: x86_64::instructions::port::Port<u16> =
             x86_64::instructions::port::Port::new(0xB004);
         pm.write(0x2000);
@@ -90,10 +92,37 @@ pub fn shutdown() -> ! {
     }
 }
 
-/// Write a single byte to the console.
+/// Reboot: FADT RESET_REG (system I/O) → 0xCF9 generic reset control → kbd.
+pub fn reboot() -> ! {
+    unsafe {
+        core::arch::asm!("cli");
+    }
+    crate::arch::acpi::reset();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Serializes console output across CPUs and interrupt contexts so that
+/// lines from different CPUs do not interleave (nor race on the VGA state).
+static CONSOLE_LOCK: crate::sync::int_spinlock::IntSpinLock<()> =
+    crate::sync::int_spinlock::IntSpinLock::new(());
+
+/// Acquire the console lock (interrupts are disabled while it is held).
+pub fn console_lock() -> crate::sync::int_spinlock::IntSpinLockGuard<'static, ()> {
+    CONSOLE_LOCK.lock()
+}
+
+/// Write a single byte to the console (takes the console lock).
 ///
 /// On x86_64, output goes to both COM1 serial port and VGA text buffer.
 pub fn console_putchar(c: u8) {
+    let _guard = CONSOLE_LOCK.lock();
+    console_putchar_unlocked(c);
+}
+
+/// Console write without taking the lock (caller must hold `console_lock()`).
+pub fn console_putchar_unlocked(c: u8) {
     // COM1 serial output
     unsafe {
         let mut lsr: x86_64::instructions::port::Port<u8> =

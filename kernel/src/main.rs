@@ -190,6 +190,9 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
 
         #[cfg(target_arch = "x86_64")]
         {
+            crate::console_println!("[init] Parsing ACPI tables...");
+            crate::arch::acpi::init();
+
             crate::console_println!("[init] Probing PCI devices...");
             arch::pci::init();
 
@@ -336,7 +339,10 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             crate::console_println!("[init] Starting secondary harts...");
-            arch::smp::start_secondary_harts(1);
+            // Real LAPIC IDs come from the ACPI MADT. Without ACPI, stay
+            // single-core (never guess sequential APIC IDs on real hardware).
+            let lapic_ids = crate::arch::acpi::lapic_ids();
+            arch::smp::start_secondary_harts(&lapic_ids);
         }
 
         crate::console_println!("[init] Initializing scheduler...");

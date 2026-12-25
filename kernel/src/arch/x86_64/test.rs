@@ -38,6 +38,9 @@ pub fn run_tests() {
     test_restore_zero_fs_base();
     test_vma_update_prot_split();
     crate::arch::multiboot2::run_tests();
+    crate::arch::acpi::run_tests();
+    crate::arch::rtc::run_tests();
+    crate::arch::pci::run_tests();
 }
 
 fn test_trap_context_size() {

@@ -129,87 +129,177 @@ impl PciDevice {
         }
     }
 
+    /// Compute a BAR size from the all-ones readback values (pure helper).
+    ///
+    /// `lower_readback` is the readback of the BAR dword; `upper_readback` is
+    /// the readback of the upper dword for 64-bit memory BARs.
+    pub fn bar_size_from_readback(
+        original: u32,
+        lower_readback: u32,
+        upper_readback: Option<u32>,
+    ) -> u64 {
+        if original & 1 == 1 {
+            // I/O space BAR
+            let mask32: u32 = !(lower_readback & 0xFFFF_FFFC);
+            (mask32 as u64).wrapping_add(1)
+        } else if let Some(up) = upper_readback {
+            // 64-bit memory BAR: combine both halves before masking.
+            let combined: u64 = ((up as u64) << 32) | ((lower_readback & 0xFFFF_FFF0) as u64);
+            (!combined).wrapping_add(1)
+        } else {
+            // 32-bit memory BAR
+            let mask32: u32 = !(lower_readback & 0xFFFF_FFF0);
+            (mask32 as u64).wrapping_add(1)
+        }
+    }
+
     /// Get BAR size by writing all 1s and reading back.
     pub fn bar_size(&self, index: usize) -> u64 {
         let original = self.bars[index];
-        pci_write(
-            self.bus,
-            self.device,
-            self.function,
-            (0x10 + index as u8 * 4) as u8,
-            0xFFFFFFFF,
-        );
-        let readback = pci_read(self.bus, self.device, self.function, 0x10 + index as u8 * 4);
-        pci_write(
-            self.bus,
-            self.device,
-            self.function,
-            (0x10 + index as u8 * 4) as u8,
-            original,
-        );
+        let off = (0x10 + index as u8 * 4) as u8;
+        pci_write(self.bus, self.device, self.function, off, 0xFFFF_FFFF);
+        let readback = pci_read(self.bus, self.device, self.function, off);
+        pci_write(self.bus, self.device, self.function, off, original);
 
-        if original & 1 == 1 {
-            // I/O space
-            (!(readback & 0xFFFFFFFC) as u64) + 1
+        let is_64bit_mem = (original & 1) == 0 && (original & 0x6) == 0x4 && index + 1 < 6;
+        let upper = if is_64bit_mem {
+            let up_off = (0x10 + (index + 1) as u8 * 4) as u8;
+            let orig_upper = self.bars[index + 1];
+            pci_write(self.bus, self.device, self.function, up_off, 0xFFFF_FFFF);
+            let up_rb = pci_read(self.bus, self.device, self.function, up_off);
+            pci_write(self.bus, self.device, self.function, up_off, orig_upper);
+            Some(up_rb)
         } else {
-            // Memory space
-            let size = (!(readback & 0xFFFFFFF0) as u64) + 1;
-            // For 64-bit BARs, include upper bits
-            if (original & 0x6) == 0x4 && index + 1 < 6 {
-                let orig_upper = self.bars[index + 1];
-                pci_write(
-                    self.bus,
-                    self.device,
-                    self.function,
-                    (0x10 + (index + 1) as u8 * 4) as u8,
-                    0xFFFFFFFF,
-                );
-                let upper_readback = pci_read(
-                    self.bus,
-                    self.device,
-                    self.function,
-                    0x10 + (index + 1) as u8 * 4,
-                );
-                pci_write(
-                    self.bus,
-                    self.device,
-                    self.function,
-                    (0x10 + (index + 1) as u8 * 4) as u8,
-                    orig_upper,
-                );
-                let upper_size = (!(upper_readback as u64)) << 32;
-                size | upper_size
-            } else {
-                size
+            None
+        };
+        Self::bar_size_from_readback(original, readback, upper)
+    }
+
+    /// True if the device exposes a capability list (status bit 4).
+    pub fn has_capabilities(&self) -> bool {
+        let status = (pci_read(self.bus, self.device, self.function, 0x04) >> 16) as u16;
+        status & (1 << 4) != 0
+    }
+
+    /// Walk the capability list (pointer at 0x34) and return the config offset
+    /// of the capability with `cap_id`, if present.
+    pub fn find_capability(&self, cap_id: u8) -> Option<u8> {
+        if !self.has_capabilities() {
+            return None;
+        }
+        let mut ptr = (pci_read(self.bus, self.device, self.function, 0x34) & 0xFF) as u8;
+        let mut guard = 0;
+        while ptr >= 0x40 && guard < 48 {
+            let word = pci_read(self.bus, self.device, self.function, ptr);
+            let id = (word & 0xFF) as u8;
+            let next = ((word >> 8) & 0xFF) as u8;
+            if id == cap_id {
+                return Some(ptr);
+            }
+            if next == 0 || next == ptr {
+                break;
+            }
+            ptr = next;
+            guard += 1;
+        }
+        None
+    }
+
+    /// Enable MSI for this device, routed to `vector` (fixed delivery, physical
+    /// destination = BSP LAPIC). Returns false if the device has no MSI cap.
+    ///
+    /// MSI capability layout (PCI spec):
+    ///   +0x0 cap id (0x05), +0x1 next, +0x2 message control (u16, bit0 enable,
+    ///   bit7 64-bit capable), +0x4 message address, +0x8/+0xC message data.
+    pub fn msi_enable(&self, vector: u8) -> bool {
+        let cap = match self.find_capability(0x05) {
+            Some(c) => c,
+            None => return false,
+        };
+        // 32-bit read at a 4-byte-aligned offset; message control lives at +2.
+        let ctrl_word = pci_read(self.bus, self.device, self.function, cap);
+        let ctrl = ((ctrl_word >> 16) & 0xFFFF) as u16;
+        let is64 = (ctrl & (1 << 7)) != 0;
+        let dest = crate::arch::lapic::lapic_id() as u32 & 0xFF;
+        let addr = 0xFEE0_0000u32 | (dest << 12);
+        if is64 {
+            pci_write(self.bus, self.device, self.function, cap + 4, addr);
+            pci_write(self.bus, self.device, self.function, cap + 8, 0);
+            let cur = pci_read(self.bus, self.device, self.function, cap + 12);
+            pci_write(
+                self.bus,
+                self.device,
+                self.function,
+                cap + 12,
+                (cur & 0xFFFF_0000) | vector as u32,
+            );
+        } else {
+            pci_write(self.bus, self.device, self.function, cap + 4, addr);
+            let cur = pci_read(self.bus, self.device, self.function, cap + 8);
+            pci_write(
+                self.bus,
+                self.device,
+                self.function,
+                cap + 8,
+                (cur & 0xFFFF_0000) | vector as u32,
+            );
+        }
+        // Enable MSI: set bit 0 of the message control field.
+        let new_ctrl = ctrl | 1;
+        let cur_word = pci_read(self.bus, self.device, self.function, cap);
+        pci_write(
+            self.bus,
+            self.device,
+            self.function,
+            cap,
+            (cur_word & 0xFFFF) | ((new_ctrl as u32) << 16),
+        );
+        true
+    }
+}
+
+fn enumerate_bus(bus: u8, depth: u8, devices: &mut Vec<PciDevice>) {
+    if depth > 8 {
+        return;
+    }
+    for device in 0..32 {
+        if let Some(dev) = PciDevice::from_bus_dev_fn(bus, device, 0) {
+            let header_type = pci_read(bus, device, 0, 0x0C);
+            let multi_function = (header_type >> 23) & 1 == 1;
+            let is_bridge = dev.class_code == 0x06 && dev.subclass == 0x04;
+            devices.push(dev);
+
+            if multi_function {
+                for function in 1..8 {
+                    if let Some(dev) = PciDevice::from_bus_dev_fn(bus, device, function) {
+                        devices.push(dev);
+                    }
+                }
+            }
+
+            if is_bridge {
+                // Secondary bus number is config byte 0x19.
+                let sec = ((pci_read(bus, device, 0, 0x18) >> 8) & 0xFF) as u8;
+                if sec != 0 && sec != bus {
+                    enumerate_bus(sec, depth + 1, devices);
+                }
             }
         }
     }
 }
 
-/// Enumerate all PCI devices on bus 0.
+/// Enumerate all PCI devices, descending through PCI-to-PCI bridges.
 pub fn enumerate() -> Vec<PciDevice> {
     let mut devices = Vec::new();
-
-    for device in 0..32 {
-        // Check function 0 first
-        if let Some(dev) = PciDevice::from_bus_dev_fn(0, device, 0) {
-            // Check if multi-function device
-            let header_type = pci_read(0, device, 0, 0x0C);
-            let multi_function = (header_type >> 23) & 1 == 1;
-
-            devices.push(dev);
-
-            if multi_function {
-                for function in 1..8 {
-                    if let Some(dev) = PciDevice::from_bus_dev_fn(0, device, function) {
-                        devices.push(dev);
-                    }
-                }
-            }
-        }
-    }
-
+    enumerate_bus(0, 0, &mut devices);
     devices
+}
+
+/// Find the first device matching class/subclass (e.g. display = 0x03/0x00).
+pub fn find_by_class(class_code: u8, subclass: u8) -> Option<PciDevice> {
+    enumerate()
+        .into_iter()
+        .find(|d| d.class_code == class_code && d.subclass == subclass)
 }
 
 /// Find the first VirtIO block device.
@@ -297,4 +387,23 @@ pub fn find_nvme() -> Option<PciDevice> {
         }
     }
     None
+}
+
+#[cfg(feature = "test_mode")]
+pub fn run_tests() {
+    use crate::test::run_test;
+
+    run_test("pci_bar_size_from_readback", || {
+        // 32-bit memory BAR of 64KB: readback 0xFFFF0000 -> !mask + 1 = 0x10000
+        let mem32 = PciDevice::bar_size_from_readback(0xFEB0_0000, 0xFFFF_0000, None) == 0x1_0000;
+        // I/O BAR of 32 bytes: readback 0xFFFFFFE1 -> &0xFFFFFFFC = 0xFFFFFFE0 -> size 0x20
+        let io = PciDevice::bar_size_from_readback(0xC001, 0xFFFF_FFE1, None) == 0x20;
+        // 64-bit memory BAR of 1GB: lower 0xC0000004, upper 0xFFFFFFFF
+        let mem64 =
+            PciDevice::bar_size_from_readback(0x4, 0xC000_0004, Some(0xFFFF_FFFF)) == 0x4000_0000;
+        // 64-bit memory BAR of 4GB: lower 0x4, upper 0xFFFFFFFE? -> size 0x1_0000_0000
+        let mem64_4g =
+            PciDevice::bar_size_from_readback(0x4, 0x0000_0004, Some(0xFFFF_FFFF)) == 0x1_0000_0000;
+        mem32 && io && mem64 && mem64_4g
+    });
 }

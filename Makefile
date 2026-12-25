@@ -40,6 +40,7 @@ ISO_DIR      := target/x86_64-iso
 ISO_FILE     := target/karte-os-x86_64.iso
 QEMU_X86_FLAGS := \
   -machine pc -cpu qemu64 -m 128M -smp 1 \
+  -device isa-debug-exit,iobase=0x501 \
   -cdrom $(ISO_FILE) -serial stdio -display none -no-reboot \
   -drive file=disk.img,format=raw,if=none,id=hd0 \
   -device ich9-ahci,id=ahci \
@@ -146,6 +147,16 @@ run-x86: _build-x86-iso disk.img
 ## Debug on x86_64 (GDB stub)
 debug-x86: _build-x86-iso disk.img
 	$(QEMU_X86) $(QEMU_X86_FLAGS) -S -s
+
+## Run on x86_64 QEMU with UEFI firmware (OVMF) — needs `ovmf` + `grub-efi-amd64-bin`
+## (grub-mkrescue emits an EFI-bootable ISO once grub-efi-amd64-bin is installed)
+QEMU_UEFI_BIOS ?= /usr/share/OVMF/OVMF_CODE.fd
+run-x86-uefi: _build-x86-iso disk.img
+	@test -f $(QEMU_UEFI_BIOS) || (echo "OVMF not found: $(QEMU_UEFI_BIOS)  (apt install ovmf)"; exit 1)
+	qemu-system-x86_64 -machine q35 -cpu qemu64 -m 256M -bios $(QEMU_UEFI_BIOS) \
+	  -device isa-debug-exit,iobase=0x501 \
+	  -cdrom $(ISO_FILE) -serial stdio -display none -no-reboot \
+	  -drive file=disk.img,format=raw,if=none,id=hd0 -device ich9-ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0
 
 ## Build + deploy + run shell (x86_64) — the one-command experience
 shell-x86: deploy-x86

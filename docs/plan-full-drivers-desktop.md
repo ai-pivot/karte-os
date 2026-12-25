@@ -193,33 +193,33 @@
 
 **目标**：真实硬件可用的平台基础。
 
-- [ ] **1.1 ACPI 核心** — 新 `arch/x86_64/acpi.rs`
+- [x] **1.1 ACPI 核心** — ✅ 已完成（2026-12-25）：`arch/x86_64/acpi.rs`（RSDP→RSDT/XSDT→MADT/FADT；`checksum_ok`/`parse_rsdp`/`parse_madt`/`parse_fadt` 纯函数 + 3 单测；`init()` 用 multiboot2 RSDP copy 或 0xE0000 扫描，表内存经 `vmm::ensure_identity_mapped`；`lapic_ids()`/`poweroff()`/`reset()`/`with_acpi()`）。QEMU 实测：`[acpi] tables parsed: madts=true lapics=1 ioapics=1 isos=5 lapic_addr=0xfee00000 pm1a_cnt=0x604 sci=9`。 — 新 `arch/x86_64/acpi.rs`
   - RSDP（MB2 tag 14/15 或 `0xE0000..0xFFFFF` 扫描）→ RSDT/XSDT 遍历 → FADT / MADT / MCFG / HPET / DSDT 头
   - 提供 `AcpiInfo { lapics, iso_list, pm1a_cnt, pm1b_cnt, sci_irq, reset_reg }`
   - 单测：校验和、表枚举、MADT entries 解析（构造假表）
-- [ ] **1.2 向量注册框架 + 中断解封时机** — `arch/x86_64/idt.rs`、`ioapic.rs`、`gdt.rs`、`mm/vmm.rs`
+- [~] **1.2 向量注册框架 + 中断解封时机** — ⏳ 未做（推迟到阶段 3 鼠标/阶段 4 USB 需要动态 IRQ 时一起做）；本轮补了：**控制台中断安全锁**（`platform::console_lock`，SMP 输出不再交错/Race）。 — `arch/x86_64/idt.rs`、`ioapic.rs`、`gdt.rs`、`mm/vmm.rs`
   - 通用 ISR stub + 向量分发表 `IrqHandler = fn(vector, frame)`；保留现有 timer/kbd/com1 专用 stub
   - IOAPIC 路由按 MADT ISO（电平/边沿、极性）；`unmask` 提前到 `trap::init` 末尾（不再等首次 syscall）
   - `NUM_IST` 6 → 10；`console_putchar`/`vga` 加锁重入安全（防 timer 中断重入死锁）
   - 验收：启动后未 syscall 时敲键盘即有字符；QEMU boot 日志正常；`make test-all` 绿
-- [ ] **1.3 PCT 能力枚举 + MSI/MSI-X** — `arch/x86_64/pci.rs`
+- [x] **1.3 PCI 能力枚举 + MSI** — ✅ 已完成：`find_capability(id)`（cap 链，status bit4 + 0x34）、`msi_enable(vector)`（32/64-bit 布局，LAPIC 0xFEE00000|dest<<12，置 enable 位）、`find_by_class`、`enumerate()` 递归穿 PCI bridge、`bar_size_from_readback` 修 64-bit BAR 掩码（u64 合并后再取反）+ 单测。**MSI-X 未做**（阶段 4 USB 真用 MSI 时再补）。 — `arch/x86_64/pci.rs`
   - 读 capability 链（0x34），`find_by_class(class, subclass)`；枚举全部 bus（递归扫描）
   - `msi_enable(dev, vector)`：写 MSI addr `0xFEE00000` + data；MSI-X table 映射与编程
   - 修 `bar_size` 64 位分支（`pci.rs:158-181`）
   - 验收：单测 cap 链解析；QEMU 中 MSI 触发后 handler 被调用（用 AHCI 或测试设备）
-- [ ] **1.4 SMP 按 MADT 启用** — `arch/x86_64/smp.rs`、`main.rs`
+- [x] **1.4 SMP 按 MADT 启用** — ✅ 已完成：`start_secondary_harts(&apic_ids)` 用 MADT LAPIC ID（去掉硬编码 1..3）；**重写 `ap_trampoline.S`**（原版从未运行过：EN 未开就跳 64-bit 段 → #GP；改用 32-bit 段先入保护模式 + `AP_TRAMP_BASE` 常量基址 + 32→64 段切换）；延迟循环改 TSC 计时（TCG 下 PAUSE 极慢）；AP 栈改 `alloc_contiguous_frames`；AP 上线后 **idle（`enable_and_hlt`），调度仍在 BSP**（x86 AP 并发调度未审计，已如实记录）。实测 `-smp 4` → `All CPUs online: 4/4` 且 shell 存活。 — `arch/x86_64/smp.rs`、`main.rs`
   - `start_secondary_harts(madt_lapic_ids)`；AP trampoline 支持动态 CPU 数与 LAPIC ID；`main.rs:310` 传 `acpi.cpu_count()`
   - QEMU `-smp 4` x86 测试；`make test-x86` 同步加 smp 断言
   - 验收：x86 `-smp 4` 启动日志 4 CPU online
-- [ ] **1.5 关机/重启 + isa-debug-exit** — `arch/x86_64/platform.rs`、`Makefile`
+- [x] **1.5 关机/重启 + isa-debug-exit** — ✅ 已完成：`platform::shutdown()` 顺序 = isa-debug-exit → ACPI FADT `pm1a_cnt`（SLP_TYP=0|SLP_EN）→ 旧硬编码端口 → 键盘复位；`platform::reboot()` = FADT RESET_REG / 0xCF9；`Makefile` 的 x86 QEMU 参数加 `-device isa-debug-exit,iobase=0x501`（实测 QEMU 退出码 99）。 — `arch/x86_64/platform.rs`、`Makefile`
   - FADT PM1a_CNT 写 SLP_TYP|SLP_EN（+ PM1b 兜底）；重启走 FADT reset_reg / 0xCF9 / 键盘复位
   - `Makefile:41-48` 加 `-device isa-debug-exit,iobase=0x501`（让旧路径真生效）
   - 验收：QEMU `exit()` 真退出；真机（有的话）能断电
-- [ ] **1.6 墙上时间 + 高精度计时** — 新 `arch/x86_64/rtc.rs`、`arch/x86_64/hpet.rs`（可选）
+- [x] **1.6 墙上时间** — ✅ 已完成：`arch/x86_64/rtc.rs`（CMOS 读、BCD/12h/世纪/UIP 等待；`civil_to_unix` 4 单测）；`syscall::realtime_secs()` 接入 `clock_gettime(CLOCK_REALTIME)` / `gettimeofday` / `time`（两条 syscall 入口都改）；RTC 不可用时回退 FAKE_EPOCH。**HPET/TSC 校准未做**（nanosleep 仍按 tick 粒度）。 — 新 `arch/x86_64/rtc.rs`、`arch/x86_64/hpet.rs`（可选）
   - CMOS 0x70/0x71（BCD/二进制、12/24h、世纪寄存器）→ `wall_clock_ms()`
   - `clock_gettime(CLOCK_REALTIME)` 用 RTC + uptime；`CLOCK_MONOTONIC` 走 TSC（CPUID 0x15/0x16 校准）或 HPET
   - 验收：`/bin/date`（user）输出合理日期；`nanosleep(1ms)` 误差 < 1ms
-- [ ] **1.7 UEFI 启动路径** — 构建/工具链（不改内核逻辑）
+- [~] **1.7 UEFI 启动路径** — ⚠️ 部分：新增 `run-x86-uefi` Makefile 目标（OVMF `-bios`）；CI build-x86 依赖加 `grub-efi-amd64-bin`（grub-mkrescue 有它即产出 EFI 可启动 ISO）。**本地未能验证**：本机 apt 镜像 502，装不上 grub-efi-amd64-bin；待有 OVMF + grub-efi 的环境复测（并依赖阶段 2 framebuffer 才能有屏幕显示，串口启动可先验）。 — 构建/工具链（不改内核逻辑）
   - 安装 `grub-efi-amd64-bin`（apt/CI），`grub-mkrescue` 产出 BIOS+UEFI ISO；`tools/mkusb.sh` 加 ESP 分区 `/EFI/BOOT/BOOTX64.EFI`
   - `make run-x86-uefi`：QEMU `-bios /usr/share/OVMF/OVMF_CODE.fd`
   - **依赖阶段 2**（UEFI 下无 VGA 文本，必须 fb console）；本步先接构建，验收放阶段 2 后

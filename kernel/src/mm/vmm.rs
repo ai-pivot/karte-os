@@ -399,6 +399,36 @@ pub fn get_kernel_page_table() -> &'static mut PageTable {
     unsafe { &mut *KERNEL_PAGE_TABLE }
 }
 
+/// Ensure `[start, end)` is identity-mapped (4KB, cached RW kernel pages) in
+/// the live kernel page table. Splits huge pages when necessary; flushes the
+/// TLB if anything new was mapped.
+///
+/// Needed for firmware tables (ACPI) that may sit outside the initial
+/// `0..total_memory` identity map.
+pub fn ensure_identity_mapped(start: usize, end: usize) {
+    let start_page = start & !(PAGE_SIZE - 1);
+    let end_page = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let root = match unsafe { KERNEL_PAGE_TABLE.as_mut() } {
+        Some(r) => r,
+        None => return,
+    };
+    let mut addr = start_page;
+    let mut mapped_any = false;
+    while addr < end_page {
+        if translate_user(root, addr).is_none() {
+            map(root, addr, addr, PTEFlags::KRW);
+            mapped_any = true;
+        }
+        addr += PAGE_SIZE;
+    }
+    if mapped_any {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::trap::flush_tlb();
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::platform::flush_tlb();
+    }
+}
+
 /// Get the physical address of the kernel page table root (for CR3 loading).
 pub fn kernel_cr3() -> u64 {
     unsafe { (KERNEL_PAGE_TABLE as *const PageTable as u64) }

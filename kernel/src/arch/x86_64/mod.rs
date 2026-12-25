@@ -8,6 +8,7 @@
 //! Everything else (GDT, IDT, paging, port I/O, TLB, interrupts) is pure Rust
 //! via the `x86_64` crate.
 
+pub mod acpi;
 pub mod boot;
 pub mod cet;
 pub mod console;
@@ -21,6 +22,7 @@ pub mod multiboot2;
 pub mod paging;
 pub mod pci;
 pub mod platform;
+pub mod rtc;
 pub mod smp;
 pub mod switch;
 pub mod trap;
