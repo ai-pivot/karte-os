@@ -9,6 +9,7 @@
 
 pub mod device;
 pub mod iface;
+pub mod stats;
 
 pub use device::NetDevice;
 pub use iface::NetStack;

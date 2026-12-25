@@ -20,6 +20,9 @@ use crate::drt::DRT_PORT;
 static DRT_FD: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
 static ANNOUNCE_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ANNOUNCE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Next RX-census report time (ms). Census prints once every 5 s, not once
+/// per timer tick while the announce sequence happens to be a multiple of 5.
+static CENSUS_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static EPHEMERAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[cfg(feature = "net_node_b")]
@@ -604,18 +607,20 @@ impl NetStack {
         }
         // RX EtherType census every ~5s (SYN-ACK hunt: IPv4 count should rise
         // if the TCP handshake is making progress).
-        if ANNOUNCE_SEQ.load(core::sync::atomic::Ordering::Relaxed) % 5 == 0 {
-            let (arp, v4, other) = (
-                crate::driver::net::RX_TYPE_ARP.load(core::sync::atomic::Ordering::Relaxed),
-                crate::driver::net::RX_TYPE_IPV4.load(core::sync::atomic::Ordering::Relaxed),
-                crate::driver::net::RX_TYPE_OTHER.load(core::sync::atomic::Ordering::Relaxed),
+        if now_ms >= CENSUS_NEXT.load(core::sync::atomic::Ordering::Relaxed) {
+            CENSUS_NEXT.store(now_ms + 5000, core::sync::atomic::Ordering::Relaxed);
+            let census = crate::net::stats::snapshot();
+            crate::console_println!(
+                "[rx] census arp={} ipv4={} other={}",
+                census.arp,
+                census.ipv4,
+                census.other
             );
-            crate::console_println!("[rx] census arp={} ipv4={} other={}", arp, v4, other);
             crate::console_println!(
                 "[rx] v4 proto tcp={} udp={} icmp={}",
-                crate::driver::net::RX_V4_TCP.load(core::sync::atomic::Ordering::Relaxed),
-                crate::driver::net::RX_V4_UDP.load(core::sync::atomic::Ordering::Relaxed),
-                crate::driver::net::RX_V4_ICMP.load(core::sync::atomic::Ordering::Relaxed),
+                census.v4_tcp,
+                census.v4_udp,
+                census.v4_icmp
             );
             // TCP socket state dump alongside the census.
             if let Some(mut guard) = NET_STACK.try_lock() {

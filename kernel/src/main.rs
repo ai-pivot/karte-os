@@ -114,6 +114,7 @@ unsafe extern "C" fn kmain(hartid: usize, dtb_ptr: usize) -> ! {
         crate::ota::run_tests();
         crate::model::run_tests();
         crate::tokpipe::run_tests();
+        crate::net::stats::run_tests();
         crate::sync::spinlock::run_tests();
         crate::sync::int_spinlock::run_tests();
         crate::sync::mutex::run_tests();

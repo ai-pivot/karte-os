@@ -28,11 +28,21 @@ ASM_TARGETS =
 endif
 
 RUST_TARGETS = shell.elf ls.elf cat.elf echo.elf mkdir.elf rm.elf env.elf pwd.elf \
- grep.elf sed.elf wc.elf head.elf tail.elf tui-demo.elf dmesg.elf vadd.elf llm.elf
+ grep.elf sed.elf wc.elf head.elf tail.elf tui-demo.elf dmesg.elf vadd.elf
 
 TARGETS = $(ASM_TARGETS) $(RUST_TARGETS)
 
 all: $(TARGETS)
+
+# ── Optional binaries (NOT part of `all`) ──────────────────────────────────
+#
+# llm.elf embeds tools/llm/weights.bin (3.2 MB of trained weights, produced by
+# tools/llm/train_char_gpt.py). The weights are generated, not source, and are
+# gitignored (`*.bin`), so llm.elf must NOT be in the default build: a clean
+# checkout has no weights and the build failed on CI (2026-10-09..2026-12).
+# Build it explicitly when you need a `--features llm_demo` kernel:
+#     python3 tools/llm/train_char_gpt.py
+#     make -C user ARCH=riscv64 llm.elf
 
 shell.elf: shell.rs syscall.rs $(LD_SCRIPT)
 	$(RUSTC) $(RUSTFLAGS_USER) -o $@ shell.rs
@@ -47,6 +57,10 @@ vadd.elf: vadd.rs syscall.rs $(LD_SCRIPT)
 
 # M1 char-level GPT inference: hot loops dominate under TCG, build at O3.
 llm.elf: llm.rs syscall.rs $(LD_SCRIPT)
+	@test -f ../tools/llm/weights.bin || { \
+		echo "error: ../tools/llm/weights.bin is missing (generated, gitignored)."; \
+		echo "       generate it first: python3 tools/llm/train_char_gpt.py"; \
+		exit 1; }
 	$(RUSTC) $(RUSTFLAGS_USER) -C opt-level=3 -o $@ llm.rs
 
 toolserver.elf: toolserver.rs syscall.rs $(LD_SCRIPT)

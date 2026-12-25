@@ -121,6 +121,9 @@ impl NetDevice {
         let result = crate::arch::virtio_net::recv_raw(&mut buf);
         match result {
             Some(len) => {
+                // RX census is recorded here (not in an arch driver) so that
+                // both riscv64 and x86_64 share one classification path.
+                crate::net::stats::record_frame(&buf[..len]);
                 let mut state = NET_STATE.lock();
                 state.rx_buf[..len].copy_from_slice(&buf[..len]);
                 state.rx_len = len;
