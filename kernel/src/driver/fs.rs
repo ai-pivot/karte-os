@@ -711,10 +711,15 @@ pub struct FileDescriptor {
     pub fd_num: usize,
 }
 
-/// Per-process file descriptor table
+/// Per-process file descriptor table.
+///
+/// Backed by a heap-allocated boxed slice: a stack-allocated
+/// `[Option<FileDescriptor>; MAX_FDS]` is ~11KB at MAX_FDS=128 and overflows a
+/// small kernel stack when constructed by value (this actually happened on
+/// CI with the 16KB RISC-V boot stack: `FdTable::new()` smashed .bss).
 #[derive(Clone)]
 pub struct FdTable {
-    fds: [Option<FileDescriptor>; MAX_FDS],
+    fds: alloc::boxed::Box<[Option<FileDescriptor>]>,
 }
 
 impl FileDescriptor {
@@ -810,8 +815,10 @@ impl FdTable {
     }
 
     pub fn new() -> Self {
+        let mut v: alloc::vec::Vec<Option<FileDescriptor>> = alloc::vec::Vec::new();
+        v.resize_with(MAX_FDS, || None);
         let mut table = FdTable {
-            fds: core::array::from_fn(|_| None),
+            fds: v.into_boxed_slice(),
         };
         // Pre-allocate stdin/stdout/stderr slots as Stdio type
         table.fds[0] = Some(FileDescriptor {

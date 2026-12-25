@@ -28,7 +28,9 @@ SECTIONS
     } > RAM
 
     . = ALIGN(16);
-    . += 4096 * 4;
+    /* 64KB boot stack — the test suite and deep call chains (FdTable/VMA
+       tables, fmt) run on this stack. 16KB was too small. */
+    . += 4096 * 16;
     _boot_stack_top = .;
 
     . = ALIGN(4096);
